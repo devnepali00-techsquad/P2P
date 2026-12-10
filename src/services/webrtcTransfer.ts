@@ -176,7 +176,10 @@ export class SenderTransferController {
   private pendingRemoteIce: RTCIceCandidateInit[] = [];
   private cancelled = false;
   private disposed = false;
-  private ackResolvers = new Map<number, () => void>();
+  private ackResolvers = new Map<
+    number,
+    { resolve: () => void; reject: (err: Error) => void; timer: number }
+  >();
   private expirationTimer: number | null = null;
   private disconnectGraceTimer: number | null = null;
 
@@ -622,7 +625,7 @@ export class SenderTransferController {
           const resolver = this.ackResolvers.get(msg.index);
           if (resolver) {
             this.ackResolvers.delete(msg.index);
-            resolver();
+            resolver.resolve();
           }
         } else if (msg.type === 'cancel') {
           this.cancelled = true;
@@ -647,7 +650,10 @@ export class SenderTransferController {
 
     channel.onclose = () => {
       if (!this.cancelled && !this.disposed) {
-        this.rejectPendingAcks();
+        this.rejectPendingAcks('Peer DataChannel closed unexpectedly.');
+        if (this.peerChannelState === 'streaming') {
+          this.handleFailure('Peer DataChannel closed unexpectedly before transfer completed.');
+        }
       }
     };
   }
@@ -828,7 +834,7 @@ export class SenderTransferController {
         if (!this.disposed) {
           this.disposeResourcesAfterCompletion();
         }
-      }, 400);
+      }, 1500);
     } catch (err) {
       if (!this.cancelled && !this.disposed) {
         this.handleFailure(
@@ -844,19 +850,30 @@ export class SenderTransferController {
         reject(new Error('Transfer cancelled.'));
         return;
       }
-      const timeout = window.setTimeout(() => {
+      const timer = window.setTimeout(() => {
         this.ackResolvers.delete(index);
         reject(new Error('Timed out waiting for receiver file confirmation.'));
       }, 30_000);
 
-      this.ackResolvers.set(index, () => {
-        window.clearTimeout(timeout);
-        resolve();
+      this.ackResolvers.set(index, {
+        timer,
+        resolve: () => {
+          window.clearTimeout(timer);
+          resolve();
+        },
+        reject: (err: Error) => {
+          window.clearTimeout(timer);
+          reject(err);
+        },
       });
     });
   }
 
-  private rejectPendingAcks(): void {
+  private rejectPendingAcks(reason = 'Transfer cancelled.'): void {
+    for (const entry of this.ackResolvers.values()) {
+      window.clearTimeout(entry.timer);
+      entry.reject(new Error(reason));
+    }
     this.ackResolvers.clear();
   }
 
@@ -1500,6 +1517,12 @@ export class ReceiverTransferController {
     channel.onerror = () => {
       if (!this.cancelled && !this.disposed) {
         this.handleFailure('DataChannel transport error.');
+      }
+    };
+
+    channel.onclose = () => {
+      if (!this.cancelled && !this.disposed && this.peerChannelState === 'streaming') {
+        this.handleFailure('Sender DataChannel closed before transfer completed.');
       }
     };
   }

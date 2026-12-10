@@ -3,7 +3,6 @@ import {
   AlertCircle,
   ArrowLeft,
   Check,
-  CheckCircle2,
   Clock,
   Copy,
   Download,
@@ -31,6 +30,7 @@ import {
   formatTransferSpeed,
   normalizeTransferCode,
 } from '../utils/formatters';
+import { AnimatedCheckmark } from './AnimatedCheckmark';
 import { DeviceStatusPanel } from './DeviceStatusPanel';
 import { TransferProgressBar } from './TransferProgressBar';
 
@@ -269,7 +269,7 @@ export function SendSessionPanel({
                 {phase === 'creating_session' || phase === 'connecting' ? (
                   <Loader2 className="h-[18px] w-[18px] animate-spin" strokeWidth={2} />
                 ) : phase === 'completed' ? (
-                  <CheckCircle2 className="h-[18px] w-[18px]" strokeWidth={2} />
+                  <AnimatedCheckmark size={20} />
                 ) : phase === 'expired' ? (
                   <Clock className="h-[18px] w-[18px]" strokeWidth={2} />
                 ) : phase === 'failed' || phase === 'cancelled' ? (
@@ -332,11 +332,27 @@ export function SendSessionPanel({
             receiverStatusText={receiverStatusLabel}
           />
 
-          {/* Status Message */}
+          {/* Status Message & Active Loading Indicator */}
           {phase !== 'completed' && phase !== 'expired' && (
-            <p className="text-xs leading-relaxed text-[#64748B] dark:text-[#A1A1AA]">
-              {statusMessage}
-            </p>
+            <div className="space-y-2.5">
+              <p className="text-xs leading-relaxed text-[#64748B] dark:text-[#A1A1AA]">
+                {statusMessage}
+              </p>
+              {(phase === 'creating_session' || phase === 'connecting') && (
+                <div className="h-1 w-full overflow-hidden rounded-full bg-[#E5E7EB] dark:bg-[#27272A]">
+                  <motion.div
+                    initial={{ x: '-100%' }}
+                    animate={{ x: '200%' }}
+                    transition={{
+                      repeat: Infinity,
+                      duration: 1.25,
+                      ease: [0.4, 0, 0.2, 1],
+                    }}
+                    className="h-full w-1/2 rounded-full bg-[#635BFF] dark:bg-[#8B80FF]"
+                  />
+                </div>
+              )}
+            </div>
           )}
 
           {/* Session Expired Dedicated Notice */}
@@ -423,51 +439,62 @@ export function SendSessionPanel({
                 </div>
               </div>
 
-              {qrDataUrl && phase === 'waiting_for_receiver' && (
-                <div className="flex flex-col gap-3.5 rounded-xl border border-[#E5E7EB] bg-[#FFFFFF] p-4 sm:flex-row sm:items-center dark:border-[#27272A] dark:bg-[#18181B]">
-                  <button
-                    type="button"
-                    onClick={() => setQrModalOpen(true)}
-                    aria-label="Expand QR code"
-                    className="group relative mx-auto shrink-0 rounded-lg border border-[#E5E7EB] bg-white p-1.5 transition-colors hover:border-[#635BFF] sm:mx-0 dark:border-[#27272A]"
+              <AnimatePresence>
+                {qrDataUrl && phase === 'waiting_for_receiver' && (
+                  <motion.div
+                    initial={{ opacity: 0, scale: 0.96, y: 4 }}
+                    animate={{ opacity: 1, scale: 1, y: 0 }}
+                    exit={{ opacity: 0, scale: 0.96 }}
+                    transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
+                    className="flex flex-col gap-3.5 rounded-xl border border-[#E5E7EB] bg-[#FFFFFF] p-4 sm:flex-row sm:items-center dark:border-[#27272A] dark:bg-[#18181B]"
                   >
-                    <img
-                      src={qrDataUrl}
-                      alt={`QR code for DropLink session ${formattedCode}`}
-                      className="h-24 w-24 block"
-                    />
-                    <span className="absolute right-1 bottom-1 inline-flex h-5 w-5 items-center justify-center rounded bg-[#111827]/75 text-white opacity-90 transition-opacity group-hover:opacity-100">
-                      <Maximize2 className="h-3 w-3" strokeWidth={2} />
-                    </span>
-                  </button>
-                  <div className="min-w-0 flex-1 text-center sm:text-left">
-                    <p className="text-xs font-semibold text-[#111827] dark:text-[#FAFAFA]">
-                      Scan QR code from receiver device
-                    </p>
-                    <p className="mt-1 text-xs leading-relaxed text-[#64748B] dark:text-[#A1A1AA]">
-                      Use the camera scanner in Receive Files or your phone camera. You will confirm approval before files stream.
-                    </p>
-                    <div className="mt-2.5 flex flex-wrap items-center justify-center gap-3 sm:justify-start">
-                      <button
-                        type="button"
-                        onClick={() => setQrModalOpen(true)}
-                        className="inline-flex items-center gap-1 text-xs font-medium text-[#635BFF] hover:underline dark:text-[#8B80FF]"
-                      >
+                    <motion.button
+                      type="button"
+                      whileHover={{ scale: 1.02 }}
+                      whileTap={{ scale: 0.98 }}
+                      transition={{ duration: 0.14 }}
+                      onClick={() => setQrModalOpen(true)}
+                      aria-label="Expand QR code"
+                      className="group relative mx-auto shrink-0 rounded-lg border border-[#E5E7EB] bg-white p-1.5 transition-colors hover:border-[#635BFF] sm:mx-0 dark:border-[#27272A]"
+                    >
+                      <img
+                        src={qrDataUrl}
+                        alt={`QR code for DropLink session ${formattedCode}`}
+                        className="block h-24 w-24"
+                      />
+                      <span className="absolute right-1 bottom-1 inline-flex h-5 w-5 items-center justify-center rounded bg-[#111827]/75 text-white opacity-90 transition-opacity group-hover:opacity-100">
                         <Maximize2 className="h-3 w-3" strokeWidth={2} />
-                        <span>Enlarge QR</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={handleDownloadQrPng}
-                        className="inline-flex items-center gap-1 text-xs font-medium text-[#64748B] hover:text-[#111827] dark:text-[#A1A1AA] dark:hover:text-[#FAFAFA]"
-                      >
-                        <Download className="h-3 w-3" strokeWidth={2} />
-                        <span>Save PNG</span>
-                      </button>
+                      </span>
+                    </motion.button>
+                    <div className="min-w-0 flex-1 text-center sm:text-left">
+                      <p className="text-xs font-semibold text-[#111827] dark:text-[#FAFAFA]">
+                        Scan QR code from receiver device
+                      </p>
+                      <p className="mt-1 text-xs leading-relaxed text-[#64748B] dark:text-[#A1A1AA]">
+                        Use the camera scanner in Receive Files or your phone camera. You will confirm approval before files stream.
+                      </p>
+                      <div className="mt-2.5 flex flex-wrap items-center justify-center gap-3 sm:justify-start">
+                        <button
+                          type="button"
+                          onClick={() => setQrModalOpen(true)}
+                          className="inline-flex items-center gap-1 text-xs font-medium text-[#635BFF] hover:underline whitespace-nowrap dark:text-[#8B80FF]"
+                        >
+                          <Maximize2 className="h-3 w-3" strokeWidth={2} />
+                          <span>Enlarge QR</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={handleDownloadQrPng}
+                          className="inline-flex items-center gap-1 text-xs font-medium text-[#64748B] hover:text-[#111827] whitespace-nowrap dark:text-[#A1A1AA] dark:hover:text-[#FAFAFA]"
+                        >
+                          <Download className="h-3 w-3" strokeWidth={2} />
+                          <span>Save PNG</span>
+                        </button>
+                      </div>
                     </div>
-                  </div>
-                </div>
-              )}
+                  </motion.div>
+                )}
+              </AnimatePresence>
             </div>
           )}
 
@@ -506,12 +533,14 @@ export function SendSessionPanel({
 
           {/* Transfer Completed Summary Screen */}
           {phase === 'completed' && progress && (
-            <div className="rounded-xl border border-emerald-600/30 bg-emerald-600/[0.05] p-4 dark:border-emerald-400/25 dark:bg-emerald-400/[0.08]">
+            <motion.div
+              initial={{ opacity: 0, y: 6 }}
+              animate={{ opacity: 1, y: 0 }}
+              transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
+              className="rounded-xl border border-emerald-600/30 bg-emerald-600/[0.05] p-4 dark:border-emerald-400/25 dark:bg-emerald-400/[0.08]"
+            >
               <div className="flex items-start gap-3">
-                <CheckCircle2
-                  className="mt-0.5 h-5 w-5 shrink-0 text-emerald-600 dark:text-emerald-400"
-                  strokeWidth={2}
-                />
+                <AnimatedCheckmark size={20} className="mt-0.5 text-emerald-600 dark:text-emerald-400" />
                 <div className="min-w-0 flex-1">
                   <p className="font-display text-sm font-semibold text-[#111827] dark:text-[#FAFAFA]">
                     All files delivered directly
@@ -532,7 +561,7 @@ export function SendSessionPanel({
                   </p>
                 </div>
               </div>
-            </div>
+            </motion.div>
           )}
 
           {/* Real Progress, Speed, ETA & Per-File Breakdown */}

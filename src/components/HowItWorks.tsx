@@ -39,13 +39,13 @@ export function HowItWorks() {
           transition={{ duration: 0.36, ease: [0.16, 1, 0.3, 1] }}
           className="mb-12 max-w-2xl"
         >
-          <p className="text-xs font-medium text-[#635BFF] dark:text-[#8B80FF]">
+          <p className="text-xs font-semibold tracking-wide text-[#635BFF] dark:text-[#8B80FF]">
             03 · Workflow
           </p>
-          <h2 className="font-display mt-1.5 text-2xl font-bold tracking-tight text-[#111827] sm:text-3xl dark:text-[#FAFAFA]">
+          <h2 className="font-display mt-2 text-balance text-2xl font-bold tracking-tight text-[#111827] sm:text-3xl dark:text-[#FAFAFA]">
             How It Works
           </h2>
-          <p className="mt-2.5 text-sm leading-relaxed text-[#64748B] sm:text-base dark:text-[#A1A1AA]">
+          <p className="mt-2.5 text-sm leading-relaxed text-[#64748B] sm:text-base dark:text-[#A1A1AA] dark:tracking-[0.005em]">
             Three straightforward steps designed to move files between devices without intermediate cloud folders or sign-in screens.
           </p>
         </motion.div>

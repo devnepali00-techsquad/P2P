@@ -37,12 +37,26 @@ function parsePositiveInt(value: string | undefined, fallback: number): number {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
 }
 
-function parseCsvList(raw: string | undefined, fallback: string[]): string[] {
+function normalizeOriginEntry(raw: string): string {
+  const trimmed = raw.trim().replace(/\/+$/, '');
+  if (!trimmed || trimmed === '*') return '';
+  if (/^https?:\/\//i.test(trimmed)) {
+    try {
+      return new URL(trimmed).origin;
+    } catch {
+      return trimmed;
+    }
+  }
+  return trimmed;
+}
+
+function parseCsvList(raw: string | undefined, fallback: string[], normalizeOrigins = false): string[] {
   if (!raw || !raw.trim()) return fallback;
-  return raw
+  const items = raw
     .split(',')
-    .map((entry) => entry.trim())
+    .map((entry) => (normalizeOrigins ? normalizeOriginEntry(entry) : entry.trim()))
     .filter((entry) => entry.length > 0 && entry !== '*');
+  return Array.from(new Set(items));
 }
 
 function parseLogLevel(raw: string | undefined): LogLevel {
@@ -84,7 +98,11 @@ export function loadConfig(): ServerConfig {
   return {
     port: parsePositiveInt(process.env.PORT, 4000),
     nodeEnv: process.env.NODE_ENV?.trim() || 'development',
-    corsOrigins: parseCsvList(process.env.CORS_ORIGIN, Array.from(new Set(defaultOrigins))),
+    corsOrigins: parseCsvList(
+      process.env.CORS_ORIGIN,
+      Array.from(new Set(defaultOrigins)),
+      true,
+    ),
     sessionTtlMs: parsePositiveInt(process.env.SESSION_TTL_MS, 15 * 60 * 1000),
     cleanupIntervalMs: parsePositiveInt(process.env.CLEANUP_INTERVAL_MS, 30 * 1000),
     httpRateLimitWindowMs: parsePositiveInt(process.env.RATE_LIMIT_WINDOW_MS, 60 * 1000),

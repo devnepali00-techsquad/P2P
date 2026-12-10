@@ -67,11 +67,15 @@ const cleanupTimer = setInterval(() => {
 }, config.cleanupIntervalMs);
 cleanupTimer.unref();
 
-httpServer.listen(config.port, () => {
+httpServer.listen(config.port, '0.0.0.0', () => {
   logger.info('server.started', {
     port: config.port,
     nodeEnv: config.nodeEnv,
     corsOrigins: config.corsOrigins,
+    httpsEnforced: config.nodeEnv === 'production' && config.requireHttpsInProd,
+    turnConfigured: Boolean(
+      config.turnUrls.length > 0 && config.turnUsername && config.turnCredential,
+    ),
     sessionTtlMs: config.sessionTtlMs,
     cleanupIntervalMs: config.cleanupIntervalMs,
   });

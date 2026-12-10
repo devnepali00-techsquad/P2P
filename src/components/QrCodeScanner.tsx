@@ -416,10 +416,24 @@ export function QrCodeScanner({
                     <p className="mt-3 max-w-[270px] text-xs leading-relaxed text-[#64748B] dark:text-[#A1A1AA]">
                       {statusNote}
                     </p>
+                    {status === 'starting' && (
+                      <div className="mt-3 h-1 w-32 overflow-hidden rounded-full bg-[#E5E7EB] dark:bg-[#27272A]">
+                        <motion.div
+                          initial={{ x: '-100%' }}
+                          animate={{ x: '200%' }}
+                          transition={{
+                            repeat: Infinity,
+                            duration: 1.2,
+                            ease: [0.4, 0, 0.2, 1],
+                          }}
+                          className="h-full w-1/2 rounded-full bg-[#635BFF] dark:bg-[#8B80FF]"
+                        />
+                      </div>
+                    )}
                     <button
                       type="button"
                       onClick={handleUseManualEntry}
-                      className="mt-3 inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-[#E5E7EB] bg-[#FFFFFF] px-3 py-1.5 text-xs font-medium text-[#111827] hover:border-[#635BFF]/50 hover:text-[#635BFF] dark:border-[#27272A] dark:bg-[#18181B] dark:text-[#FAFAFA] dark:hover:border-[#8B80FF]/50 dark:hover:text-[#8B80FF]"
+                      className="mt-3 inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-[#E5E7EB] bg-[#FFFFFF] px-3.5 py-1.5 text-xs font-medium text-[#111827] transition-colors hover:border-[#635BFF]/50 hover:text-[#635BFF] whitespace-nowrap dark:border-[#27272A] dark:bg-[#18181B] dark:text-[#FAFAFA] dark:hover:border-[#8B80FF]/50 dark:hover:text-[#8B80FF]"
                     >
                       <Keyboard className="h-3.5 w-3.5" strokeWidth={1.8} />
                       <span>Use Manual Code Entry</span>

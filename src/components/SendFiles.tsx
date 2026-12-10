@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type ChangeEvent, type DragEvent } from 'react';
 import {
   AlertTriangle,
+  Files,
   FolderOpen,
   KeyRound,
   Plus,
@@ -373,13 +374,13 @@ export function SendFiles({ isHighlighted = false }: SendFilesProps) {
           className="mb-10 flex flex-col justify-between gap-4 sm:flex-row sm:items-end"
         >
           <div>
-            <p className="text-xs font-medium text-[#635BFF] dark:text-[#8B80FF]">
+            <p className="text-xs font-semibold tracking-wide text-[#635BFF] dark:text-[#8B80FF]">
               01 · Outbound Transfer
             </p>
-            <h2 className="font-display mt-1.5 text-2xl font-bold tracking-tight text-[#111827] sm:text-3xl dark:text-[#FAFAFA]">
+            <h2 className="font-display mt-2 text-balance text-2xl font-bold tracking-tight text-[#111827] sm:text-3xl dark:text-[#FAFAFA]">
               Send Files
             </h2>
-            <p className="mt-2 max-w-xl text-sm leading-relaxed text-[#64748B] sm:text-base dark:text-[#A1A1AA]">
+            <p className="mt-2.5 max-w-xl text-sm leading-relaxed text-[#64748B] sm:text-base dark:text-[#A1A1AA] dark:tracking-[0.005em]">
               Drop files directly from your device to create an 8-character WebRTC transfer session. Files stream directly browser-to-browser.
             </p>
           </div>
@@ -645,26 +646,32 @@ export function SendFiles({ isHighlighted = false }: SendFilesProps) {
                           {!hasFiles ? (
                             <motion.div
                               key="empty-state"
-                              initial={{ opacity: 0 }}
-                              animate={{ opacity: 1 }}
-                              exit={{ opacity: 0 }}
-                              transition={{ duration: 0.16 }}
-                              className="flex min-h-[210px] flex-col items-center justify-center rounded-xl border border-[#E5E7EB] bg-[#F8FAFC] px-5 py-8 text-center dark:border-[#27272A] dark:bg-[#09090B]"
+                              initial={{ opacity: 0, y: 4 }}
+                              animate={{ opacity: 1, y: 0 }}
+                              exit={{ opacity: 0, y: -4 }}
+                              transition={{ duration: 0.16, ease: [0.16, 1, 0.3, 1] }}
+                              className="flex min-h-[240px] flex-col items-center justify-center rounded-xl border border-dashed border-[#E5E7EB] bg-[#F8FAFC] px-5 py-8 text-center dark:border-[#27272A] dark:bg-[#09090B]"
                             >
-                              <p className="font-display text-sm font-semibold text-[#111827] dark:text-[#FAFAFA]">
+                              <span className="inline-flex h-12 w-12 items-center justify-center rounded-xl border border-[#E5E7EB] bg-[#FFFFFF] text-[#64748B] dark:border-[#27272A] dark:bg-[#18181B] dark:text-[#A1A1AA]">
+                                <Files className="h-5 w-5" strokeWidth={1.8} />
+                              </span>
+                              <p className="font-display mt-4 text-sm font-semibold text-[#111827] dark:text-[#FAFAFA]">
                                 No files selected
                               </p>
                               <p className="mt-1.5 max-w-[260px] text-xs leading-relaxed text-[#64748B] dark:text-[#A1A1AA]">
                                 Drop files on the left or click Browse Files to review file details, previews, and total payload size.
                               </p>
-                              <button
+                              <motion.button
                                 type="button"
+                                whileHover={{ scale: 1.01 }}
+                                whileTap={{ scale: 0.98 }}
+                                transition={{ duration: 0.14 }}
                                 onClick={openFilePicker}
-                                className="mt-4 inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-[#E5E7EB] bg-[#FFFFFF] px-3.5 py-1.5 text-xs font-medium text-[#111827] transition-colors hover:border-[#635BFF]/50 hover:text-[#635BFF] dark:border-[#27272A] dark:bg-[#18181B] dark:text-[#FAFAFA] dark:hover:border-[#8B80FF]/50 dark:hover:text-[#8B80FF]"
+                                className="mt-4 inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-[#E5E7EB] bg-[#FFFFFF] px-4 py-1.5 text-xs font-medium text-[#111827] transition-colors hover:border-[#635BFF]/50 hover:text-[#635BFF] whitespace-nowrap dark:border-[#27272A] dark:bg-[#18181B] dark:text-[#FAFAFA] dark:hover:border-[#8B80FF]/50 dark:hover:text-[#8B80FF]"
                               >
                                 <FolderOpen className="h-3.5 w-3.5" strokeWidth={1.8} />
                                 <span>Choose Files</span>
-                              </button>
+                              </motion.button>
                             </motion.div>
                           ) : (
                             <motion.ul

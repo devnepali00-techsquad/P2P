@@ -1,0 +1,42 @@
+services:
+  - type: web
+    name: droplink-signaling
+    runtime: node
+    plan: starter
+    rootDir: server
+    buildCommand: npm install && npm run build
+    startCommand: npm start
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: REQUIRE_HTTPS_IN_PROD
+        value: "true"
+      - key: LOG_LEVEL
+        value: info
+      - key: CORS_ORIGIN
+        sync: false
+      - key: STUN_URLS
+        value: stun:stun.l.google.com:19302,stun:stun1.l.google.com:19302
+      - key: TURN_URLS
+        sync: false
+      - key: TURN_USERNAME
+        sync: false
+      - key: TURN_CREDENTIAL
+        sync: false
+      - key: SESSION_TTL_MS
+        value: "900000"
+      - key: CLEANUP_INTERVAL_MS
+        value: "30000"
+      - key: RATE_LIMIT_WINDOW_MS
+        value: "60000"
+      - key: RATE_LIMIT_MAX_REQUESTS
+        value: "60"
+      - key: SOCKET_MAX_CONNECTIONS_PER_IP
+        value: "15"
+      - key: SOCKET_MAX_JOIN_ATTEMPTS_PER_MIN
+        value: "12"
+      - key: SOCKET_MAX_EVENTS_PER_MIN
+        value: "180"
+      - key: MAX_SIGNAL_BUFFER_BYTES
+        value: "65536"

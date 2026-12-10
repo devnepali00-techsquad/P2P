@@ -307,13 +307,13 @@ export function ReceiveFiles({ isHighlighted = false }: ReceiveFilesProps) {
           transition={{ duration: 0.36, ease: [0.16, 1, 0.3, 1] }}
           className="mb-10"
         >
-          <p className="text-xs font-medium text-[#635BFF] dark:text-[#8B80FF]">
+          <p className="text-xs font-semibold tracking-wide text-[#635BFF] dark:text-[#8B80FF]">
             02 · Inbound Transfer
           </p>
-          <h2 className="font-display mt-1.5 text-2xl font-bold tracking-tight text-[#111827] sm:text-3xl dark:text-[#FAFAFA]">
+          <h2 className="font-display mt-2 text-balance text-2xl font-bold tracking-tight text-[#111827] sm:text-3xl dark:text-[#FAFAFA]">
             Receive Files
           </h2>
-          <p className="mt-2 max-w-xl text-sm leading-relaxed text-[#64748B] sm:text-base dark:text-[#A1A1AA]">
+          <p className="mt-2.5 max-w-xl text-sm leading-relaxed text-[#64748B] sm:text-base dark:text-[#A1A1AA] dark:tracking-[0.005em]">
             Enter the 8-character transfer code or scan the sender&apos;s QR code to establish a direct peer-to-peer WebRTC download.
           </p>
         </motion.div>

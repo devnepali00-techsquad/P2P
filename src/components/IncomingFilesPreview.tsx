@@ -28,6 +28,7 @@ import {
   getFileTypeLabel,
   isPreviewableFile,
 } from '../utils/formatters';
+import { AnimatedCheckmark } from './AnimatedCheckmark';
 import { DeviceStatusPanel } from './DeviceStatusPanel';
 import { FilePreviewModal, type PreviewTargetFile } from './FilePreviewModal';
 import { FileTypeIcon } from './FileTypeIcon';
@@ -328,9 +329,9 @@ export function IncomingFilesPreview({
                 <div className="rounded-xl border border-emerald-600/30 bg-emerald-600/[0.05] p-4 dark:border-emerald-400/25 dark:bg-emerald-400/[0.08]">
                   <div className="flex items-start justify-between gap-3">
                     <div className="flex items-start gap-3">
-                      <CheckCircle2
-                        className="mt-0.5 h-5 w-5 shrink-0 text-emerald-600 dark:text-emerald-400"
-                        strokeWidth={2}
+                      <AnimatedCheckmark
+                        size={20}
+                        className="mt-0.5 text-emerald-600 dark:text-emerald-400"
                       />
                       <div>
                         <p className="font-display text-sm font-semibold text-[#111827] dark:text-[#FAFAFA]">
@@ -545,6 +546,18 @@ export function IncomingFilesPreview({
                   <p className="mt-1.5 max-w-[270px] text-xs leading-relaxed text-[#64748B] dark:text-[#A1A1AA]">
                     {statusMessage}
                   </p>
+                  <div className="mt-4 h-1 w-40 overflow-hidden rounded-full bg-[#E5E7EB] dark:bg-[#27272A]">
+                    <motion.div
+                      initial={{ x: '-100%' }}
+                      animate={{ x: '200%' }}
+                      transition={{
+                        repeat: Infinity,
+                        duration: 1.25,
+                        ease: [0.4, 0, 0.2, 1],
+                      }}
+                      className="h-full w-1/2 rounded-full bg-[#635BFF] dark:bg-[#8B80FF]"
+                    />
+                  </div>
                 </motion.div>
               )}
           </AnimatePresence>
