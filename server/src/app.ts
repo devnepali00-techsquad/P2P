@@ -9,6 +9,85 @@ export interface CreateAppOptions {
   mountFrontendMiddleware?: boolean;
 }
 
+function getRequestHostCandidates(
+  headers: Record<string, string | string[] | undefined>,
+  allowForwardedHost: boolean,
+): string[] {
+  const candidates: string[] = [];
+  const rawHost = headers.host;
+  if (typeof rawHost === 'string' && rawHost.trim()) {
+    candidates.push(rawHost.split(',')[0].trim().toLowerCase());
+  }
+  if (allowForwardedHost) {
+    const rawForwarded = headers['x-forwarded-host'];
+    if (typeof rawForwarded === 'string' && rawForwarded.trim()) {
+      candidates.push(rawForwarded.split(',')[0].trim().toLowerCase());
+    }
+  }
+  return candidates;
+}
+
+export function isRequestOriginAllowed(
+  origin: string | undefined,
+  headers: Record<string, string | string[] | undefined>,
+  config: ServerConfig,
+  allowForwardedSameHost = false,
+): boolean {
+  if (!origin) return true;
+
+  let parsedOrigin: URL;
+  try {
+    parsedOrigin = new URL(origin);
+  } catch {
+    return false;
+  }
+
+  if (config.corsOrigins.includes(parsedOrigin.origin)) {
+    return true;
+  }
+
+  const originHost = parsedOrigin.host.toLowerCase();
+  const hostCandidates = getRequestHostCandidates(headers, allowForwardedSameHost);
+  if (hostCandidates.includes(originHost)) {
+    return true;
+  }
+
+  if (allowForwardedSameHost) {
+    const originHostname = parsedOrigin.hostname.toLowerCase();
+    const isLoopback = originHostname === 'localhost' || originHostname === '127.0.0.1';
+    if (isLoopback && hostCandidates.some((h) => h === 'localhost' || h === '127.0.0.1')) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+export function createOriginCorsMiddleware(
+  config: ServerConfig,
+  logger: StructuredLogger,
+  options: { allowForwardedSameHost?: boolean; methods?: string[] } = {},
+) {
+  const allowForwarded = Boolean(options.allowForwardedSameHost);
+  const methods = options.methods ?? ['GET', 'OPTIONS'];
+
+  return cors((req, callback) => {
+    const origin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
+    if (isRequestOriginAllowed(origin, req.headers, config, allowForwarded)) {
+      callback(null, {
+        origin: true,
+        methods,
+        credentials: false,
+        maxAge: 600,
+      });
+      return;
+    }
+
+    logger.warn('http.cors_blocked', { origin });
+    callback(new Error('Origin not allowed by CORS policy.'));
+  });
+}
+
 export function createApp(
   config: ServerConfig,
   logger: StructuredLogger,
@@ -21,7 +100,9 @@ export function createApp(
   // Security headers + optional HTTPS enforcement in production
   app.use((req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('X-Frame-Options', 'DENY');
+    if (!options.mountFrontendMiddleware) {
+      res.setHeader('X-Frame-Options', 'DENY');
+    }
     res.setHeader('Referrer-Policy', 'no-referrer');
 
     if (
@@ -39,24 +120,11 @@ export function createApp(
     next();
   });
 
-  // Environment-configured CORS allowlist
+  // Environment-configured CORS allowlist + strict same-origin check
   app.use(
-    cors({
-      origin: (origin, callback) => {
-        if (!origin) {
-          callback(null, true);
-          return;
-        }
-        if (config.corsOrigins.includes(origin)) {
-          callback(null, true);
-          return;
-        }
-        logger.warn('http.cors_blocked', { origin });
-        callback(new Error('Origin not allowed by CORS policy.'));
-      },
+    createOriginCorsMiddleware(config, logger, {
+      allowForwardedSameHost: Boolean(options.mountFrontendMiddleware),
       methods: ['GET', 'OPTIONS'],
-      credentials: false,
-      maxAge: 600,
     }),
   );
 

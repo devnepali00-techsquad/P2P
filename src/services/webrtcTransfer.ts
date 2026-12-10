@@ -16,8 +16,10 @@ import { getLocalDeviceInfo } from '../utils/deviceInfo';
 import { getFileExtension } from '../utils/formatters';
 import {
   createSignalingSocket,
+  diagnoseSignalingError,
   emitWithAck,
   fetchIceServers,
+  resolveSignalingBaseUrl,
 } from './signalingClient';
 
 const CHUNK_SIZE_BYTES = 64 * 1024; // 64 KB safe across WebRTC SCTP implementations
@@ -40,7 +42,11 @@ type DataChannelControlMessage =
   | { type: 'transfer-complete' }
   | { type: 'cancel'; reason: string };
 
-function isSocketConnectedPromise(socket: Socket, timeoutMs = 8000): Promise<void> {
+function isSocketConnectedPromise(
+  socket: Socket,
+  baseUrl: string,
+  timeoutMs = 20000,
+): Promise<void> {
   if (socket.connected) return Promise.resolve();
   return new Promise((resolve, reject) => {
     let settled = false;
@@ -48,7 +54,7 @@ function isSocketConnectedPromise(socket: Socket, timeoutMs = 8000): Promise<voi
       if (settled) return;
       settled = true;
       cleanup();
-      reject(new Error('Timed out connecting to signaling server.'));
+      reject(new Error(`Timed out connecting to signaling server at ${baseUrl}.`));
     }, timeoutMs);
 
     const onConnect = () => {
@@ -62,7 +68,9 @@ function isSocketConnectedPromise(socket: Socket, timeoutMs = 8000): Promise<voi
       if (settled) return;
       settled = true;
       cleanup();
-      reject(new Error(err.message || 'Unable to reach signaling server.'));
+      void diagnoseSignalingError(baseUrl, err).then((msg) => {
+        reject(new Error(msg));
+      });
     };
 
     const cleanup = () => {
@@ -168,6 +176,7 @@ export interface SenderCallbacks {
 
 export class SenderTransferController {
   private socket: Socket | null = null;
+  private resolvedSignalingUrl: string | undefined = undefined;
   private pc: RTCPeerConnection | null = null;
   private dc: RTCDataChannel | null = null;
   private sessionCode: string | null = null;
@@ -275,11 +284,15 @@ export class SenderTransferController {
     this.callbacks.onPhaseChange('creating_session', 'Connecting to signaling server...');
 
     try {
-      const socket = createSignalingSocket();
+      const signalingUrl = await resolveSignalingBaseUrl();
+      if (this.disposed) return;
+      this.resolvedSignalingUrl = signalingUrl;
+
+      const socket = createSignalingSocket(signalingUrl);
       this.socket = socket;
       this.bindSocketListeners(socket);
 
-      await isSocketConnectedPromise(socket);
+      await isSocketConnectedPromise(socket, signalingUrl);
       if (this.disposed) return;
 
       this.signalingState = 'connected';
@@ -519,7 +532,7 @@ export class SenderTransferController {
     if (!this.socket || !this.sessionCode || !this.authToken) return;
 
     try {
-      const iceServers = await fetchIceServers();
+      const iceServers = await fetchIceServers(this.resolvedSignalingUrl);
       if (this.disposed || this.cancelled) return;
 
       const pc = new RTCPeerConnection({ iceServers });
@@ -977,6 +990,7 @@ export interface ReceiverCallbacks {
 
 export class ReceiverTransferController {
   private socket: Socket | null = null;
+  private resolvedSignalingUrl: string | undefined = undefined;
   private pc: RTCPeerConnection | null = null;
   private dc: RTCDataChannel | null = null;
   private sessionCode: string | null = null;
@@ -1113,11 +1127,15 @@ export class ReceiverTransferController {
     this.callbacks.onStateChange('connecting', 'Connecting to signaling server...');
 
     try {
-      const socket = createSignalingSocket();
+      const signalingUrl = await resolveSignalingBaseUrl();
+      if (this.disposed) return;
+      this.resolvedSignalingUrl = signalingUrl;
+
+      const socket = createSignalingSocket(signalingUrl);
       this.socket = socket;
       this.bindSocketListeners(socket);
 
-      await isSocketConnectedPromise(socket);
+      await isSocketConnectedPromise(socket, signalingUrl);
       if (this.disposed) return;
 
       this.signalingState = 'connected';
@@ -1440,7 +1458,7 @@ export class ReceiverTransferController {
 
   private async preparePeerConnection(): Promise<void> {
     if (this.pc) return;
-    const iceServers = await fetchIceServers();
+    const iceServers = await fetchIceServers(this.resolvedSignalingUrl);
     if (this.disposed || this.cancelled) return;
 
     const pc = new RTCPeerConnection({ iceServers });

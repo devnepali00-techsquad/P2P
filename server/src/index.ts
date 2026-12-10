@@ -21,9 +21,14 @@ const io = new Server(httpServer, {
         callback(null, true);
         return;
       }
-      if (config.corsOrigins.includes(origin)) {
-        callback(null, true);
-        return;
+      try {
+        const normalizedOrigin = new URL(origin).origin;
+        if (config.corsOrigins.includes(normalizedOrigin)) {
+          callback(null, true);
+          return;
+        }
+      } catch {
+        // Invalid origin header falls through to rejection
       }
       logger.warn('socket.cors_blocked', { origin });
       callback(new Error('Origin not allowed by CORS policy.'));

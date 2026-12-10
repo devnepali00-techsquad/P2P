@@ -2,7 +2,11 @@ import express from 'express';
 import http from 'node:http';
 import path from 'node:path';
 import { Server } from 'socket.io';
-import { createApp } from './server/src/app.ts';
+import {
+  createApp,
+  createOriginCorsMiddleware,
+  isRequestOriginAllowed,
+} from './server/src/app.ts';
 import { loadConfig } from './server/src/config/env.ts';
 import { SessionStore } from './server/src/services/sessionStore.ts';
 import { registerSignalingHandlers } from './server/src/socket/registerSignaling.ts';
@@ -24,25 +28,33 @@ async function startIntegratedServer() {
   const httpServer = http.createServer(app);
 
   const io = new Server(httpServer, {
-    cors: {
-      origin: (origin, callback) => {
-        if (!origin) {
-          callback(null, true);
-          return;
-        }
-        if (config.corsOrigins.includes(origin)) {
-          callback(null, true);
-          return;
-        }
-        logger.warn('socket.cors_blocked', { origin });
-        callback(new Error('Origin not allowed by CORS policy.'));
-      },
-      methods: ['GET', 'POST'],
-      credentials: false,
+    allowRequest: (req, callback) => {
+      const origin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
+      if (isRequestOriginAllowed(origin, req.headers, config, true)) {
+        callback(null, true);
+        return;
+      }
+      logger.warn('socket.cors_blocked', { origin });
+      callback('Origin not allowed by CORS policy.', false);
     },
     maxHttpBufferSize: config.maxHttpBufferSizeBytes,
     pingInterval: 25_000,
     pingTimeout: 20_000,
+  });
+
+  io.engine.use(
+    createOriginCorsMiddleware(config, logger, {
+      allowForwardedSameHost: true,
+      methods: ['GET', 'POST', 'OPTIONS'],
+    }),
+  );
+
+  io.engine.on('connection_error', (err) => {
+    logger.warn('socket.engine_connection_error', {
+      code: err.code,
+      message: err.message,
+      origin: typeof err.req?.headers?.origin === 'string' ? err.req.headers.origin : undefined,
+    });
   });
 
   const { pruneRateLimiters } = registerSignalingHandlers(
@@ -90,6 +102,10 @@ async function startIntegratedServer() {
     });
   }
 
+  httpServer.on('error', (err) => {
+    logger.error('server.http_error', { message: err.message });
+  });
+
   httpServer.listen(config.port, '0.0.0.0', () => {
     logger.info('server.started', {
       mode: config.nodeEnv === 'production' ? 'production' : 'development',
@@ -111,6 +127,17 @@ async function startIntegratedServer() {
 
   process.on('SIGTERM', () => shutdown('SIGTERM'));
   process.on('SIGINT', () => shutdown('SIGINT'));
+
+  process.on('unhandledRejection', (reason) => {
+    logger.error('process.unhandled_rejection', {
+      message: reason instanceof Error ? reason.message : String(reason),
+    });
+  });
+
+  process.on('uncaughtException', (err) => {
+    logger.error('process.uncaught_exception', { message: err.message });
+    shutdown('UNCAUGHT_EXCEPTION');
+  });
 }
 
 void startIntegratedServer();

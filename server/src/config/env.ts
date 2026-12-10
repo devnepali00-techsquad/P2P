@@ -40,14 +40,16 @@ function parsePositiveInt(value: string | undefined, fallback: number): number {
 function normalizeOriginEntry(raw: string): string {
   const trimmed = raw.trim().replace(/\/+$/, '');
   if (!trimmed || trimmed === '*') return '';
-  if (/^https?:\/\//i.test(trimmed)) {
-    try {
-      return new URL(trimmed).origin;
-    } catch {
-      return trimmed;
-    }
+  const withScheme = /^https?:\/\//i.test(trimmed)
+    ? trimmed
+    : /^(localhost|127\.0\.0\.1)(:\d+)?$/i.test(trimmed)
+      ? `http://${trimmed}`
+      : `https://${trimmed}`;
+  try {
+    return new URL(withScheme).origin;
+  } catch {
+    return trimmed;
   }
-  return trimmed;
 }
 
 function parseCsvList(raw: string | undefined, fallback: string[], normalizeOrigins = false): string[] {
