@@ -1,0 +1,57 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-display: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-sans: "DM Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+
+  --color-canvas-light: #F8FAFC;
+  --color-surface-light: #FFFFFF;
+  --color-primary-light: #635BFF;
+  --color-ink-light: #111827;
+  --color-muted-light: #64748B;
+  --color-line-light: #E5E7EB;
+
+  --color-canvas-dark: #09090B;
+  --color-surface-dark: #18181B;
+  --color-primary-dark: #8B80FF;
+  --color-ink-dark: #FAFAFA;
+  --color-muted-dark: #A1A1AA;
+  --color-line-dark: #27272A;
+}
+
+@layer base {
+  :root {
+    color-scheme: light;
+    background-color: #F8FAFC;
+    color: #111827;
+    font-family: var(--font-sans);
+  }
+
+  .dark {
+    color-scheme: dark;
+    background-color: #09090B;
+    color: #FAFAFA;
+  }
+
+  body {
+    background-color: #F8FAFC;
+    color: #111827;
+    transition: background-color 200ms cubic-bezier(0.16, 1, 0.3, 1), color 200ms cubic-bezier(0.16, 1, 0.3, 1);
+    overflow-x: hidden;
+  }
+
+  .dark body {
+    background-color: #09090B;
+    color: #FAFAFA;
+  }
+
+  h1, h2, h3, h4, .font-display {
+    font-family: var(--font-display);
+  }
+
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+}
