@@ -101,7 +101,7 @@ export async function diagnoseSignalingError(baseUrl: string, err: Error): Promi
     return raw;
   }
 
-  const probe = await probeHealthEndpoint(baseUrl, 2500);
+  const probe = await probeHealthEndpoint(baseUrl, 2500, 'droplink-signaling');
   if (probe.status === 403) {
     const originHint = typeof window !== 'undefined' ? window.location.origin : 'this site';
     return `Signaling server at ${baseUrl} rejected ${originHint} (HTTP 403). Verify CORS_ORIGIN includes ${originHint}.`;
@@ -109,6 +109,11 @@ export async function diagnoseSignalingError(baseUrl: string, err: Error): Promi
 
   if (probe.reachable) {
     return `Signaling socket handshake failed at ${baseUrl} (${raw || 'transport error'}). Check WebSocket proxy support and retry.`;
+  }
+
+  const configured = import.meta.env.VITE_SIGNALING_URL?.trim();
+  if (!configured && typeof window !== 'undefined' && baseUrl === window.location.origin) {
+    return `No DropLink signaling server was found at ${baseUrl}. Set VITE_SIGNALING_URL in your frontend deployment (for example, to your Render backend URL) and redeploy.`;
   }
 
   if (typeof window !== 'undefined' && baseUrl !== window.location.origin) {
@@ -154,12 +159,16 @@ export function createSignalingSocket(resolvedBaseUrl?: string): Socket {
     typeof window !== 'undefined' && window.location.protocol === 'https:';
 
   return io(baseUrl, {
+    path: '/socket.io/',
     transports: ['polling', 'websocket'],
     tryAllTransports: true,
     withCredentials: sameOrigin,
     secure: isSecurePage || baseUrl.startsWith('https://'),
     autoConnect: true,
-    reconnection: false,
+    reconnection: true,
+    reconnectionAttempts: 3,
+    reconnectionDelay: 1000,
+    reconnectionDelayMax: 3000,
     timeout: 20000,
   });
 }

@@ -15,6 +15,9 @@ const { app, httpRateLimiter } = createApp(config, logger);
 const httpServer = http.createServer(app);
 
 const io = new Server(httpServer, {
+  path: '/socket.io/',
+  transports: ['polling', 'websocket'],
+  allowUpgrades: true,
   cors: {
     origin: (origin, callback) => {
       if (!origin) {

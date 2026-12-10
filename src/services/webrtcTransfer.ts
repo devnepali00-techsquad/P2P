@@ -45,26 +45,36 @@ type DataChannelControlMessage =
 function isSocketConnectedPromise(
   socket: Socket,
   baseUrl: string,
-  timeoutMs = 20000,
+  timeoutMs = 25000,
 ): Promise<void> {
-  if (socket.connected) return Promise.resolve();
+  if (socket.connected) {
+    socket.io.reconnection(false);
+    return Promise.resolve();
+  }
   return new Promise((resolve, reject) => {
     let settled = false;
+    let lastError: Error = new Error('Unable to reach the signaling server.');
+
     const timer = window.setTimeout(() => {
       if (settled) return;
       settled = true;
       cleanup();
-      reject(new Error(`Timed out connecting to signaling server at ${baseUrl}.`));
+      void diagnoseSignalingError(baseUrl, lastError).then((msg) => {
+        reject(new Error(msg));
+      });
     }, timeoutMs);
 
     const onConnect = () => {
       if (settled) return;
       settled = true;
       cleanup();
+      // Session state on the server is bound to the active socket ID, so disable
+      // post-connect auto-reconnect once paired and handle drops explicitly.
+      socket.io.reconnection(false);
       resolve();
     };
 
-    const onError = (err: Error) => {
+    const failWithError = (err: Error) => {
       if (settled) return;
       settled = true;
       cleanup();
@@ -73,14 +83,29 @@ function isSocketConnectedPromise(
       });
     };
 
+    const onError = (err: Error) => {
+      lastError = err;
+      const lower = (err.message || '').toLowerCase();
+      // Fail immediately on explicit server rejection or when reconnection is disabled
+      if (!socket.active || lower.includes('cors') || lower.includes('too many')) {
+        failWithError(err);
+      }
+    };
+
+    const onReconnectFailed = () => {
+      failWithError(lastError);
+    };
+
     const cleanup = () => {
       window.clearTimeout(timer);
       socket.off('connect', onConnect);
       socket.off('connect_error', onError);
+      socket.io.off('reconnect_failed', onReconnectFailed);
     };
 
     socket.on('connect', onConnect);
     socket.on('connect_error', onError);
+    socket.io.on('reconnect_failed', onReconnectFailed);
   });
 }
 

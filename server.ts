@@ -28,6 +28,9 @@ async function startIntegratedServer() {
   const httpServer = http.createServer(app);
 
   const io = new Server(httpServer, {
+    path: '/socket.io/',
+    transports: ['polling', 'websocket'],
+    allowUpgrades: true,
     allowRequest: (req, callback) => {
       const origin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
       if (isRequestOriginAllowed(origin, req.headers, config, true)) {
