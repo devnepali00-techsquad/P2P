@@ -4,6 +4,7 @@ import {
   FolderOpen,
   KeyRound,
   Plus,
+  RefreshCw,
   Trash2,
   UploadCloud,
   X,
@@ -12,13 +13,22 @@ import { AnimatePresence, motion } from 'motion/react';
 import { checkBrowserWebRTCSupport } from '../services/webrtcContract';
 import { SenderTransferController } from '../services/webrtcTransfer';
 import type {
+  InterruptedSessionSnapshot,
   InvalidFileIssue,
+  PeerStatusSnapshot,
   SendTransferPhase,
   SendWorkspaceView,
   StagedFile,
   TransferProgressMetrics,
 } from '../types/transfer';
+import { getLocalDeviceInfo } from '../utils/deviceInfo';
 import { formatFileSize, getFileExtension } from '../utils/formatters';
+import {
+  clearSessionSnapshot,
+  consumeInterruptedSession,
+  saveActiveSessionSnapshot,
+} from '../utils/sessionRecovery';
+import { FilePreviewModal, type PreviewTargetFile } from './FilePreviewModal';
 import { FileQueueItem } from './FileQueueItem';
 import { SendSessionPanel } from './SendSessionPanel';
 
@@ -27,6 +37,14 @@ interface SendFilesProps {
 }
 
 const MAX_BROWSER_RECOMMENDED_BYTES = 10 * 1024 * 1024 * 1024; // 10 GB safety hint
+
+const INITIAL_DIAGNOSTICS: PeerStatusSnapshot = {
+  senderDevice: getLocalDeviceInfo(),
+  receiverDevice: null,
+  signalingState: 'disconnected',
+  peerChannelState: 'idle',
+  networkOnline: typeof navigator !== 'undefined' ? navigator.onLine : true,
+};
 
 export function SendFiles({ isHighlighted = false }: SendFilesProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -41,23 +59,43 @@ export function SendFiles({ isHighlighted = false }: SendFilesProps) {
   const [transferPhase, setTransferPhase] = useState<SendTransferPhase>('idle');
   const [statusMessage, setStatusMessage] = useState('');
   const [sessionCode, setSessionCode] = useState<string | null>(null);
+  const [expiresAt, setExpiresAt] = useState<number | null>(null);
   const [progress, setProgress] = useState<TransferProgressMetrics | null>(null);
+  const [diagnostics, setDiagnostics] = useState<PeerStatusSnapshot>(INITIAL_DIAGNOSTICS);
+  const [previewFile, setPreviewFile] = useState<PreviewTargetFile | null>(null);
+  const [interruptedSession, setInterruptedSession] =
+    useState<InterruptedSessionSnapshot | null>(null);
 
   const webrtcSupported = checkBrowserWebRTCSupport();
 
-  useEffect(() => {
-    const controller = new SenderTransferController({
+  const createController = () =>
+    new SenderTransferController({
       onPhaseChange: (phase, message) => {
         setTransferPhase(phase);
         setStatusMessage(message);
       },
-      onSessionCode: (code) => {
+      onSessionCode: (code, expiration) => {
         setSessionCode(code);
+        setExpiresAt(expiration);
+      },
+      onSessionExpirationUpdated: (expiration) => {
+        setExpiresAt(expiration);
       },
       onProgress: (metrics) => {
         setProgress(metrics);
       },
+      onDiagnosticsChange: (snapshot) => {
+        setDiagnostics(snapshot);
+      },
     });
+
+  useEffect(() => {
+    const recovered = consumeInterruptedSession('sender');
+    if (recovered && recovered.files.length > 0) {
+      setInterruptedSession(recovered);
+    }
+
+    const controller = createController();
     controllerRef.current = controller;
 
     return () => {
@@ -65,6 +103,56 @@ export function SendFiles({ isHighlighted = false }: SendFilesProps) {
       controllerRef.current = null;
     };
   }, []);
+
+  // Keep sessionStorage snapshot synced while active so refresh recovery can inform the user
+  useEffect(() => {
+    const isLive =
+      workspaceView === 'session' &&
+      (transferPhase === 'creating_session' ||
+        transferPhase === 'waiting_for_receiver' ||
+        transferPhase === 'pending_approval' ||
+        transferPhase === 'connecting' ||
+        transferPhase === 'connected_waiting_accept' ||
+        transferPhase === 'transferring');
+
+    if (isLive && stagedFiles.length > 0) {
+      saveActiveSessionSnapshot({
+        role: 'sender',
+        code: sessionCode,
+        phase: transferPhase,
+        files: stagedFiles.map((f) => ({ name: f.name, size: f.size, type: f.type })),
+        expiresAt,
+        updatedAt: Date.now(),
+      });
+    } else if (
+      transferPhase === 'completed' ||
+      transferPhase === 'cancelled' ||
+      transferPhase === 'expired' ||
+      transferPhase === 'idle'
+    ) {
+      clearSessionSnapshot('sender');
+    }
+  }, [expiresAt, sessionCode, stagedFiles, transferPhase, workspaceView]);
+
+  // Warn before accidental browser refresh/tab close during an active transfer or waiting session
+  useEffect(() => {
+    const shouldWarnUnload =
+      workspaceView === 'session' &&
+      (transferPhase === 'waiting_for_receiver' ||
+        transferPhase === 'pending_approval' ||
+        transferPhase === 'connecting' ||
+        transferPhase === 'connected_waiting_accept' ||
+        transferPhase === 'transferring');
+
+    if (!shouldWarnUnload) return;
+
+    const handleBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => window.removeEventListener('beforeunload', handleBeforeUnload);
+  }, [transferPhase, workspaceView]);
 
   const processIncomingFiles = (incomingList: File[], extraIssues: InvalidFileIssue[] = []) => {
     const validFiles: StagedFile[] = [];
@@ -113,9 +201,11 @@ export function SendFiles({ isHighlighted = false }: SendFilesProps) {
     });
 
     if (validFiles.length > 0) {
+      setInterruptedSession(null);
       if (workspaceView === 'session') {
         controllerRef.current?.cancelTransfer('File queue updated by sender.');
         setSessionCode(null);
+        setExpiresAt(null);
         setProgress(null);
       }
       setStagedFiles((prev) => [...prev, ...validFiles]);
@@ -171,7 +261,8 @@ export function SendFiles({ isHighlighted = false }: SendFilesProps) {
             issues.push({
               id: `dir-${entry.name}-${Date.now()}`,
               fileName: entry.name,
-              reason: 'Folders cannot be dropped directly. Compress into a .zip or select files inside.',
+              reason:
+                'Folders cannot be dropped directly. Compress into a .zip or select files inside.',
             });
           }
         }
@@ -219,10 +310,12 @@ export function SendFiles({ isHighlighted = false }: SendFilesProps) {
 
   const handleClearAll = () => {
     controllerRef.current?.cancelTransfer();
+    clearSessionSnapshot('sender');
     setStagedFiles([]);
     setInvalidIssues([]);
     setDuplicateNotice(null);
     setSessionCode(null);
+    setExpiresAt(null);
     setProgress(null);
     setTransferPhase('idle');
     setWorkspaceView('queue');
@@ -230,9 +323,11 @@ export function SendFiles({ isHighlighted = false }: SendFilesProps) {
 
   const startLiveSession = () => {
     if (stagedFiles.length === 0 || !controllerRef.current) return;
+    setInterruptedSession(null);
     setInvalidIssues([]);
     setDuplicateNotice(null);
     setSessionCode(null);
+    setExpiresAt(null);
     setProgress(null);
     setWorkspaceView('session');
     void controllerRef.current.startSession(stagedFiles);
@@ -240,21 +335,17 @@ export function SendFiles({ isHighlighted = false }: SendFilesProps) {
 
   const handleCancelSession = () => {
     controllerRef.current?.cancelTransfer();
+    clearSessionSnapshot('sender');
     setSessionCode(null);
+    setExpiresAt(null);
   };
 
   const handleEditFiles = () => {
     controllerRef.current?.dispose();
-    const controller = new SenderTransferController({
-      onPhaseChange: (phase, message) => {
-        setTransferPhase(phase);
-        setStatusMessage(message);
-      },
-      onSessionCode: (code) => setSessionCode(code),
-      onProgress: (metrics) => setProgress(metrics),
-    });
-    controllerRef.current = controller;
+    clearSessionSnapshot('sender');
+    controllerRef.current = createController();
     setSessionCode(null);
+    setExpiresAt(null);
     setProgress(null);
     setTransferPhase('idle');
     setWorkspaceView('queue');
@@ -296,6 +387,62 @@ export function SendFiles({ isHighlighted = false }: SendFilesProps) {
             WebRTC Engine: {webrtcSupported ? 'Browser Supported' : 'Unavailable'}
           </div>
         </motion.div>
+
+        {/* Browser Refresh Recovery Notice */}
+        <AnimatePresence>
+          {interruptedSession && (
+            <motion.div
+              initial={{ opacity: 0, y: -6 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -6 }}
+              transition={{ duration: 0.18 }}
+              role="status"
+              className="mb-6 flex flex-col justify-between gap-4 rounded-xl border border-amber-500/35 bg-amber-500/[0.06] p-4 sm:flex-row sm:items-center dark:border-amber-400/30 dark:bg-amber-400/[0.08]"
+            >
+              <div className="flex items-start gap-3">
+                <RefreshCw
+                  className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400"
+                  strokeWidth={2}
+                />
+                <div className="text-xs">
+                  <p className="font-semibold text-[#111827] dark:text-[#FAFAFA]">
+                    Previous outbound session was interrupted by a page refresh
+                  </p>
+                  <p className="mt-1 text-[#64748B] dark:text-[#A1A1AA]">
+                    Browsers release local file handles on reload ({interruptedSession.files.length}{' '}
+                    {interruptedSession.files.length === 1 ? 'file' : 'files'}:{' '}
+                    {interruptedSession.files
+                      .slice(0, 3)
+                      .map((f) => f.name)
+                      .join(', ')}
+                    {interruptedSession.files.length > 3
+                      ? `, +${interruptedSession.files.length - 3} more`
+                      : ''}
+                    ). Select your files again to generate a fresh code.
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={openFilePicker}
+                  className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg bg-[#635BFF] px-3.5 py-1.5 text-xs font-medium text-white hover:bg-[#544CE8] dark:bg-[#8B80FF] dark:text-[#09090B]"
+                >
+                  <FolderOpen className="h-3.5 w-3.5" strokeWidth={2} />
+                  <span>Re-select Files</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setInterruptedSession(null)}
+                  aria-label="Dismiss recovery notice"
+                  className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-[#64748B] hover:text-[#111827] dark:text-[#A1A1AA] dark:hover:text-[#FAFAFA]"
+                >
+                  <X className="h-4 w-4" strokeWidth={2} />
+                </button>
+              </div>
+            </motion.div>
+          )}
+        </AnimatePresence>
 
         <motion.div
           initial={{ opacity: 0, y: 16 }}
@@ -452,7 +599,9 @@ export function SendFiles({ isHighlighted = false }: SendFilesProps) {
                     phase={transferPhase}
                     statusMessage={statusMessage}
                     sessionCode={sessionCode}
+                    expiresAt={expiresAt}
                     progress={progress}
+                    diagnostics={diagnostics}
                     onApproveReceiver={() => void controllerRef.current?.approveReceiver()}
                     onRejectReceiver={() => void controllerRef.current?.rejectReceiver()}
                     onCancel={handleCancelSession}
@@ -506,7 +655,7 @@ export function SendFiles({ isHighlighted = false }: SendFilesProps) {
                                 No files selected
                               </p>
                               <p className="mt-1.5 max-w-[260px] text-xs leading-relaxed text-[#64748B] dark:text-[#A1A1AA]">
-                                Drop files on the left or click Browse Files to review file details and total payload size.
+                                Drop files on the left or click Browse Files to review file details, previews, and total payload size.
                               </p>
                               <button
                                 type="button"
@@ -525,7 +674,7 @@ export function SendFiles({ isHighlighted = false }: SendFilesProps) {
                               exit={{ opacity: 0 }}
                               transition={{ duration: 0.16 }}
                               aria-label="Selected files queue"
-                              className="max-h-[236px] divide-y divide-[#E5E7EB] overflow-y-auto rounded-xl border border-[#E5E7EB] bg-[#F8FAFC] dark:divide-[#27272A] dark:border-[#27272A] dark:bg-[#09090B]"
+                              className="max-h-[250px] divide-y divide-[#E5E7EB] overflow-y-auto rounded-xl border border-[#E5E7EB] bg-[#F8FAFC] dark:divide-[#27272A] dark:border-[#27272A] dark:bg-[#09090B]"
                             >
                               <AnimatePresence initial={false}>
                                 {stagedFiles.map((file) => (
@@ -533,6 +682,15 @@ export function SendFiles({ isHighlighted = false }: SendFilesProps) {
                                     key={file.id}
                                     file={file}
                                     onRemove={handleRemoveFile}
+                                    onPreview={(target) =>
+                                      setPreviewFile({
+                                        name: target.name,
+                                        size: target.size,
+                                        type: target.type,
+                                        extension: target.extension,
+                                        fileRef: target.fileRef,
+                                      })
+                                    }
                                   />
                                 ))}
                               </AnimatePresence>
@@ -573,6 +731,8 @@ export function SendFiles({ isHighlighted = false }: SendFilesProps) {
           </div>
         </motion.div>
       </div>
+
+      <FilePreviewModal file={previewFile} onClose={() => setPreviewFile(null)} />
     </section>
   );
 }

@@ -1,21 +1,30 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
-import { ArrowRight, ClipboardPaste, X } from 'lucide-react';
-import { motion } from 'motion/react';
+import { ArrowRight, ClipboardPaste, RefreshCw, X } from 'lucide-react';
+import { AnimatePresence, motion } from 'motion/react';
 import { ReceiverTransferController } from '../services/webrtcTransfer';
 import type {
   CompletedReceivedFile,
   IncomingFileItem,
+  InterruptedSessionSnapshot,
+  PeerStatusSnapshot,
   ReceiveConnectionState,
   TransferProgressMetrics,
 } from '../types/transfer';
+import { getLocalDeviceInfo } from '../utils/deviceInfo';
 import {
+  extractTransferCodeFromInput,
   isValidTransferCode,
   normalizeTransferCode,
   stripTransferCode,
 } from '../utils/formatters';
+import {
+  clearSessionSnapshot,
+  consumeInterruptedSession,
+  saveActiveSessionSnapshot,
+} from '../utils/sessionRecovery';
 import { ConnectionStatusBanner } from './ConnectionStatusBanner';
 import { IncomingFilesPreview } from './IncomingFilesPreview';
-import { QrScannerPlaceholder } from './QrScannerPlaceholder';
+import { QrCodeScanner } from './QrCodeScanner';
 
 interface ReceiveFilesProps {
   isHighlighted?: boolean;
@@ -23,8 +32,17 @@ interface ReceiveFilesProps {
 
 const IDLE_MESSAGE = 'Waiting for an 8-character uppercase alphanumeric transfer code.';
 
+const INITIAL_DIAGNOSTICS: PeerStatusSnapshot = {
+  senderDevice: null,
+  receiverDevice: getLocalDeviceInfo(),
+  signalingState: 'disconnected',
+  peerChannelState: 'idle',
+  networkOnline: typeof navigator !== 'undefined' ? navigator.onLine : true,
+};
+
 export function ReceiveFiles({ isHighlighted = false }: ReceiveFilesProps) {
   const controllerRef = useRef<ReceiverTransferController | null>(null);
+  const codeInputRef = useRef<HTMLInputElement | null>(null);
 
   const [code, setCode] = useState('');
   const [connectionState, setConnectionState] = useState<ReceiveConnectionState>('idle');
@@ -33,6 +51,10 @@ export function ReceiveFiles({ isHighlighted = false }: ReceiveFilesProps) {
   const [incomingFiles, setIncomingFiles] = useState<IncomingFileItem[]>([]);
   const [savedFiles, setSavedFiles] = useState<CompletedReceivedFile[]>([]);
   const [progress, setProgress] = useState<TransferProgressMetrics | null>(null);
+  const [expiresAt, setExpiresAt] = useState<number | null>(null);
+  const [diagnostics, setDiagnostics] = useState<PeerStatusSnapshot>(INITIAL_DIAGNOSTICS);
+  const [interruptedSession, setInterruptedSession] =
+    useState<InterruptedSessionSnapshot | null>(null);
 
   useEffect(() => {
     const controller = new ReceiverTransferController({
@@ -43,26 +65,51 @@ export function ReceiveFiles({ isHighlighted = false }: ReceiveFilesProps) {
       onManifest: (files) => {
         setIncomingFiles(files);
       },
+      onSessionMeta: (expiration) => {
+        setExpiresAt(expiration);
+      },
       onProgress: (metrics) => {
         setProgress(metrics);
       },
       onFileSaved: (file) => {
         setSavedFiles((prev) => [...prev, file]);
       },
+      onDiagnosticsChange: (snapshot) => {
+        setDiagnostics(snapshot);
+      },
     });
     controllerRef.current = controller;
 
     // Pre-fill code if opened from a scanned QR handoff URL (?code=XXXXXXXX)
+    let loadedFromUrl = false;
     if (typeof window !== 'undefined') {
       const params = new URLSearchParams(window.location.search);
       const urlCode = params.get('code');
       if (urlCode) {
         const formatted = normalizeTransferCode(urlCode);
         if (formatted) {
+          loadedFromUrl = true;
           setCode(formatted);
           if (isValidTransferCode(formatted)) {
             setStatusMessage(`Loaded code ${formatted} from link. Select Connect to request pairing.`);
+            window.setTimeout(() => {
+              document.getElementById('receive')?.scrollIntoView({ behavior: 'smooth' });
+            }, 180);
           }
+        }
+      }
+    }
+
+    if (!loadedFromUrl) {
+      const recovered = consumeInterruptedSession('receiver');
+      if (recovered && recovered.code) {
+        const formatted = normalizeTransferCode(recovered.code);
+        if (isValidTransferCode(formatted)) {
+          setCode(formatted);
+          setInterruptedSession(recovered);
+          setStatusMessage(
+            `Restored code ${formatted} after page refresh. Click Reconnect if the sender is still waiting.`,
+          );
         }
       }
     }
@@ -73,10 +120,56 @@ export function ReceiveFiles({ isHighlighted = false }: ReceiveFilesProps) {
     };
   }, []);
 
+  // Persist active receiver session context for refresh recovery
+  useEffect(() => {
+    const isBusy =
+      connectionState === 'connecting' ||
+      connectionState === 'awaiting_approval' ||
+      connectionState === 'connected' ||
+      connectionState === 'transferring';
+
+    if (isBusy && isValidTransferCode(code)) {
+      saveActiveSessionSnapshot({
+        role: 'receiver',
+        code,
+        phase: connectionState,
+        files: incomingFiles.map((f) => ({ name: f.name, size: f.size, type: f.type })),
+        expiresAt,
+        updatedAt: Date.now(),
+      });
+    } else if (
+      connectionState === 'completed' ||
+      connectionState === 'cancelled' ||
+      connectionState === 'expired' ||
+      connectionState === 'idle'
+    ) {
+      clearSessionSnapshot('receiver');
+    }
+  }, [code, connectionState, expiresAt, incomingFiles]);
+
+  // Warn before accidental refresh while connected or receiving
+  useEffect(() => {
+    const shouldWarnUnload =
+      connectionState === 'awaiting_approval' ||
+      connectionState === 'connecting' ||
+      connectionState === 'connected' ||
+      connectionState === 'transferring';
+
+    if (!shouldWarnUnload) return;
+
+    const handleBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => window.removeEventListener('beforeunload', handleBeforeUnload);
+  }, [connectionState]);
+
   const handleCodeChange = (raw: string) => {
     const hasDisallowedChars = /[^A-Za-z0-9-\s]/.test(raw);
     const formatted = normalizeTransferCode(raw);
     setCode(formatted);
+    setInterruptedSession(null);
 
     if (hasDisallowedChars) {
       setValidationHint('Only uppercase letters (A–Z) and numbers (0–9) are allowed.');
@@ -104,6 +197,7 @@ export function ReceiveFiles({ isHighlighted = false }: ReceiveFilesProps) {
 
   const handlePasteCode = async () => {
     setValidationHint(null);
+    setInterruptedSession(null);
 
     try {
       if (!navigator.clipboard || !navigator.clipboard.readText) {
@@ -115,17 +209,7 @@ export function ReceiveFiles({ isHighlighted = false }: ReceiveFilesProps) {
       }
 
       const rawText = await navigator.clipboard.readText();
-      // Support pasting full share URLs or raw codes
-      let candidate = rawText;
-      try {
-        const maybeUrl = new URL(rawText.trim());
-        const urlCode = maybeUrl.searchParams.get('code');
-        if (urlCode) candidate = urlCode;
-      } catch {
-        // Not a URL, treat as raw code
-      }
-
-      const formatted = normalizeTransferCode(candidate);
+      const formatted = extractTransferCodeFromInput(rawText);
       if (!formatted) {
         setConnectionState('invalid_code');
         setStatusMessage('Clipboard did not contain valid alphanumeric characters.');
@@ -150,28 +234,33 @@ export function ReceiveFiles({ isHighlighted = false }: ReceiveFilesProps) {
 
   const handleClear = () => {
     controllerRef.current?.reset();
+    clearSessionSnapshot('receiver');
+    setInterruptedSession(null);
     setCode('');
     setValidationHint(null);
     setIncomingFiles([]);
     setSavedFiles([]);
     setProgress(null);
+    setExpiresAt(null);
     setConnectionState('idle');
     setStatusMessage(IDLE_MESSAGE);
   };
 
-  const attemptConnect = () => {
+  const attemptConnect = (overrideCode?: string) => {
+    const targetCode = overrideCode ?? code;
     setValidationHint(null);
+    setInterruptedSession(null);
 
-    if (!code.trim()) {
+    if (!targetCode.trim()) {
       setConnectionState('invalid_code');
       setStatusMessage('Transfer code is required. Enter or paste an 8-character code first.');
       return;
     }
 
-    if (!isValidTransferCode(code)) {
+    if (!isValidTransferCode(targetCode)) {
       setConnectionState('invalid_code');
       setStatusMessage(
-        `"${code}" is invalid. Enter 8 uppercase alphanumeric characters (e.g. A7K9-2M4P).`,
+        `"${targetCode}" is invalid. Enter 8 uppercase alphanumeric characters (e.g. A7K9-2M4P).`,
       );
       return;
     }
@@ -179,7 +268,18 @@ export function ReceiveFiles({ isHighlighted = false }: ReceiveFilesProps) {
     setIncomingFiles([]);
     setSavedFiles([]);
     setProgress(null);
-    void controllerRef.current?.connectWithCode(code);
+    setExpiresAt(null);
+    void controllerRef.current?.connectWithCode(targetCode);
+  };
+
+  const handleQrCodeScanned = (formattedCode: string) => {
+    setCode(formattedCode);
+    attemptConnect(formattedCode);
+  };
+
+  const handleFallbackToManual = () => {
+    codeInputRef.current?.focus();
+    codeInputRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
   };
 
   const handleConnectSubmit = (e: FormEvent) => {
@@ -214,9 +314,56 @@ export function ReceiveFiles({ isHighlighted = false }: ReceiveFilesProps) {
             Receive Files
           </h2>
           <p className="mt-2 max-w-xl text-sm leading-relaxed text-[#64748B] sm:text-base dark:text-[#A1A1AA]">
-            Enter the 8-character transfer code from the sender to establish a direct peer-to-peer WebRTC download.
+            Enter the 8-character transfer code or scan the sender&apos;s QR code to establish a direct peer-to-peer WebRTC download.
           </p>
         </motion.div>
+
+        {/* Browser Refresh Recovery Notice */}
+        <AnimatePresence>
+          {interruptedSession && (
+            <motion.div
+              initial={{ opacity: 0, y: -6 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -6 }}
+              transition={{ duration: 0.18 }}
+              role="status"
+              className="mb-6 flex flex-col justify-between gap-4 rounded-xl border border-amber-500/35 bg-amber-500/[0.06] p-4 sm:flex-row sm:items-center dark:border-amber-400/30 dark:bg-amber-400/[0.08]"
+            >
+              <div className="flex items-start gap-3">
+                <RefreshCw
+                  className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400"
+                  strokeWidth={2}
+                />
+                <div className="text-xs">
+                  <p className="font-semibold text-[#111827] dark:text-[#FAFAFA]">
+                    Inbound session interrupted by page refresh
+                  </p>
+                  <p className="mt-1 text-[#64748B] dark:text-[#A1A1AA]">
+                    Code <span className="font-mono font-semibold">{code}</span> has been restored. If the sender still has the session open, click Reconnect to pair again.
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => attemptConnect()}
+                  className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg bg-[#635BFF] px-3.5 py-1.5 text-xs font-medium text-white hover:bg-[#544CE8] dark:bg-[#8B80FF] dark:text-[#09090B]"
+                >
+                  <RefreshCw className="h-3.5 w-3.5" strokeWidth={2} />
+                  <span>Reconnect</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setInterruptedSession(null)}
+                  aria-label="Dismiss recovery notice"
+                  className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-[#64748B] hover:text-[#111827] dark:text-[#A1A1AA] dark:hover:text-[#FAFAFA]"
+                >
+                  <X className="h-4 w-4" strokeWidth={2} />
+                </button>
+              </div>
+            </motion.div>
+          )}
+        </AnimatePresence>
 
         <motion.div
           initial={{ opacity: 0, y: 16 }}
@@ -230,7 +377,7 @@ export function ReceiveFiles({ isHighlighted = false }: ReceiveFilesProps) {
           }`}
         >
           <div className="grid grid-cols-1 gap-6 lg:grid-cols-12 lg:gap-7">
-            {/* Left Column: Transfer Code Form + QR Scanner */}
+            {/* Left Column: Transfer Code Form + Live QR Scanner */}
             <div className="flex flex-col gap-6 lg:col-span-6">
               <form
                 onSubmit={handleConnectSubmit}
@@ -272,6 +419,7 @@ export function ReceiveFiles({ isHighlighted = false }: ReceiveFilesProps) {
                   {/* Uppercase 8-char Alphanumeric Input */}
                   <div className="mt-4">
                     <input
+                      ref={codeInputRef}
                       id="transfer-code-input"
                       type="text"
                       inputMode="text"
@@ -321,7 +469,11 @@ export function ReceiveFiles({ isHighlighted = false }: ReceiveFilesProps) {
                 </div>
               </form>
 
-              <QrScannerPlaceholder />
+              <QrCodeScanner
+                disabled={isBusy}
+                onCodeScanned={handleQrCodeScanned}
+                onFallbackToManual={handleFallbackToManual}
+              />
             </div>
 
             {/* Right Column: Live Incoming Files, Progress, Accept & Download */}
@@ -331,11 +483,13 @@ export function ReceiveFiles({ isHighlighted = false }: ReceiveFilesProps) {
                 incomingFiles={incomingFiles}
                 savedFiles={savedFiles}
                 progress={progress}
+                expiresAt={expiresAt}
+                diagnostics={diagnostics}
                 statusMessage={statusMessage}
                 onAcceptAndDownload={() => controllerRef.current?.acceptAndDownload()}
                 onCancelTransfer={() => controllerRef.current?.cancelTransfer()}
                 onResetToIdle={handleClear}
-                onRetryConnect={attemptConnect}
+                onRetryConnect={() => attemptConnect()}
               />
             </div>
           </div>

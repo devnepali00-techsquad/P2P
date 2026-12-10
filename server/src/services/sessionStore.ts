@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import type {
   FileMetadataSummary,
+  PeerDeviceSummary,
   PeerRole,
   TransferSession,
 } from '../types/signaling.ts';
@@ -58,6 +59,7 @@ export class SessionStore {
   public createSession(
     senderSocketId: string,
     files: FileMetadataSummary[],
+    senderDevice: PeerDeviceSummary | null = null,
     now = Date.now(),
   ): { session: TransferSession; replacedPreviousCode: string | null } {
     let replacedPreviousCode: string | null = null;
@@ -72,8 +74,10 @@ export class SessionStore {
       status: 'waiting',
       senderSocketId,
       senderAuthToken: generateAuthToken(),
+      senderDevice,
       receiverSocketId: null,
       receiverAuthToken: null,
+      receiverDevice: null,
       files,
       createdAt: now,
       lastActivityAt: now,
@@ -89,6 +93,7 @@ export class SessionStore {
   public joinSession(
     code: string,
     receiverSocketId: string,
+    receiverDevice: PeerDeviceSummary | null = null,
     now = Date.now(),
   ): JoinSessionResult {
     const session = this.sessions.get(code);
@@ -129,6 +134,7 @@ export class SessionStore {
     session.status = 'pending_approval';
     session.receiverSocketId = receiverSocketId;
     session.receiverAuthToken = receiverAuthToken;
+    session.receiverDevice = receiverDevice;
     session.lastActivityAt = now;
     session.expiresAt = now + this.sessionTtlMs;
     this.socketToCode.set(receiverSocketId, code);
@@ -141,7 +147,7 @@ export class SessionStore {
     senderSocketId: string,
     authToken: string,
     now = Date.now(),
-  ): { ok: true; receiverSocketId: string } | { ok: false; message: string } {
+  ): { ok: true; receiverSocketId: string; expiresAt: number } | { ok: false; message: string } {
     const session = this.sessions.get(code);
     if (!session || now >= session.expiresAt) {
       if (session) this.deleteSession(code);
@@ -163,7 +169,7 @@ export class SessionStore {
     session.lastActivityAt = now;
     session.expiresAt = now + this.sessionTtlMs;
 
-    return { ok: true, receiverSocketId: session.receiverSocketId };
+    return { ok: true, receiverSocketId: session.receiverSocketId, expiresAt: session.expiresAt };
   }
 
   public rejectReceiver(
@@ -196,6 +202,7 @@ export class SessionStore {
 
     session.receiverSocketId = null;
     session.receiverAuthToken = null;
+    session.receiverDevice = null;
     session.status = 'waiting';
     session.lastActivityAt = now;
     session.expiresAt = now + this.sessionTtlMs;
@@ -294,6 +301,7 @@ export class SessionStore {
     if (session.receiverSocketId === socketId) {
       session.receiverSocketId = null;
       session.receiverAuthToken = null;
+      session.receiverDevice = null;
       session.status = 'waiting';
       session.lastActivityAt = now;
       session.expiresAt = now + this.sessionTtlMs;

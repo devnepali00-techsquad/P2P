@@ -96,7 +96,7 @@ export function Hero({ onSelectAction }: HeroProps) {
                     Receive Files
                   </div>
                   <p className="mt-1 text-sm text-[#64748B] dark:text-[#A1A1AA]">
-                    Enter a 6-character code or scan a QR handoff
+                    Enter an 8-character code or scan a QR handoff
                   </p>
                 </div>
               </motion.button>

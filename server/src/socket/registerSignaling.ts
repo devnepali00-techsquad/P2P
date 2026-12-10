@@ -16,6 +16,7 @@ import {
   normalizeCodeInput,
   validateAnswerPayload,
   validateAuthToken,
+  validateDeviceSummary,
   validateFileMetadataList,
   validateIceCandidatePayload,
   validateOfferPayload,
@@ -84,10 +85,10 @@ export function registerSignalingHandlers(
         return;
       }
 
-      const rawFiles =
-        payload && typeof payload === 'object'
-          ? (payload as Record<string, unknown>).files
-          : undefined;
+      const rawObj =
+        payload && typeof payload === 'object' ? (payload as Record<string, unknown>) : {};
+      const rawFiles = rawObj.files;
+      const senderDevice = validateDeviceSummary(rawObj.device);
       const fileCheck = validateFileMetadataList(rawFiles);
       if (!fileCheck.valid) {
         safeAck(ack, {
@@ -101,6 +102,7 @@ export function registerSignalingHandlers(
         const { session, replacedPreviousCode } = sessionStore.createSession(
           socket.id,
           fileCheck.files,
+          senderDevice,
         );
 
         if (replacedPreviousCode) {
@@ -165,10 +167,10 @@ export function registerSignalingHandlers(
         return;
       }
 
-      const rawCode =
-        payload && typeof payload === 'object'
-          ? (payload as Record<string, unknown>).code
-          : undefined;
+      const joinObj =
+        payload && typeof payload === 'object' ? (payload as Record<string, unknown>) : {};
+      const rawCode = joinObj.code;
+      const receiverDevice = validateDeviceSummary(joinObj.device);
       const code = normalizeCodeInput(rawCode);
       if (!code) {
         safeAck(ack, {
@@ -181,7 +183,7 @@ export function registerSignalingHandlers(
         return;
       }
 
-      const result = sessionStore.joinSession(code, socket.id);
+      const result = sessionStore.joinSession(code, socket.id, receiverDevice);
       if (!result.ok) {
         logger.info('session.join_rejected', {
           code: maskCode(code),
@@ -201,6 +203,7 @@ export function registerSignalingHandlers(
       const requestNotice: ReceiverRequestedNotice = {
         code: session.code,
         requestedAt: Date.now(),
+        receiverDevice: session.receiverDevice,
         note: 'A receiver requested to join this session. Approve to authorize WebRTC negotiation.',
       };
       io.to(session.senderSocketId).emit('session:receiver-requested', requestNotice);
@@ -216,6 +219,7 @@ export function registerSignalingHandlers(
         role: 'receiver',
         status: session.status,
         files: session.files,
+        senderDevice: session.senderDevice,
         expiresAt: session.expiresAt,
         note: 'Awaiting sender authorization before establishing peer connection.',
       };
@@ -255,6 +259,7 @@ export function registerSignalingHandlers(
       const approvedNotice: SessionApprovedNotice = {
         code,
         approvedAt: Date.now(),
+        expiresAt: approval.expiresAt,
       };
       io.to(approval.receiverSocketId).emit('session:approved', approvedNotice);
 

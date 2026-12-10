@@ -1,12 +1,18 @@
 import type { Socket } from 'socket.io-client';
 import type {
   CompletedReceivedFile,
+  FileTransferProgress,
   IncomingFileItem,
+  PeerChannelState,
+  PeerDeviceInfo,
+  PeerStatusSnapshot,
   ReceiveConnectionState,
   SendTransferPhase,
+  SignalingLinkState,
   StagedFile,
   TransferProgressMetrics,
 } from '../types/transfer';
+import { getLocalDeviceInfo } from '../utils/deviceInfo';
 import { getFileExtension } from '../utils/formatters';
 import {
   createSignalingSocket,
@@ -17,7 +23,9 @@ import {
 const CHUNK_SIZE_BYTES = 64 * 1024; // 64 KB safe across WebRTC SCTP implementations
 const BUFFERED_AMOUNT_LOW_THRESHOLD = 256 * 1024; // 256 KB
 const MAX_BUFFERED_AMOUNT = 1024 * 1024; // 1 MB high-water mark
-const SPEED_WINDOW_MS = 800;
+const SPEED_WINDOW_MS = 450;
+const PROGRESS_EMIT_INTERVAL_MS = 85;
+const TRANSIENT_DISCONNECT_GRACE_MS = 3500;
 
 type DataChannelControlMessage =
   | {
@@ -113,7 +121,6 @@ function waitForDataChannelDrain(
     const onClose = () => fail('DataChannel closed during backpressure wait.');
     const onError = () => fail('DataChannel encountered an error while draining buffer.');
 
-    // Fallback poll in case a browser misses a bufferedamountlow event under heavy load
     const pollTimer = window.setInterval(() => {
       if (isCancelled()) {
         fail('Transfer cancelled.');
@@ -134,8 +141,7 @@ function waitForDataChannelDrain(
   });
 }
 
-function triggerBrowserBlobDownload(blob: Blob, fileName: string): void {
-  const objectUrl = URL.createObjectURL(blob);
+function triggerBrowserBlobDownload(objectUrl: string, fileName: string): void {
   const anchor = document.createElement('a');
   anchor.href = objectUrl;
   anchor.download = fileName;
@@ -144,17 +150,20 @@ function triggerBrowserBlobDownload(blob: Blob, fileName: string): void {
   document.body.appendChild(anchor);
   anchor.click();
   document.body.removeChild(anchor);
+}
 
-  // Release temporary Object URL after browser begins streaming the download
-  window.setTimeout(() => {
-    URL.revokeObjectURL(objectUrl);
-  }, 5000);
+function computeEtaSeconds(remainingBytes: number, speedBps: number): number | null {
+  if (remainingBytes <= 0) return 0;
+  if (!Number.isFinite(speedBps) || speedBps <= 100) return null;
+  return remainingBytes / speedBps;
 }
 
 export interface SenderCallbacks {
   onPhaseChange: (phase: SendTransferPhase, message: string) => void;
   onSessionCode: (code: string, expiresAt: number) => void;
+  onSessionExpirationUpdated?: (expiresAt: number) => void;
   onProgress: (metrics: TransferProgressMetrics) => void;
+  onDiagnosticsChange?: (snapshot: PeerStatusSnapshot) => void;
 }
 
 export class SenderTransferController {
@@ -168,20 +177,95 @@ export class SenderTransferController {
   private cancelled = false;
   private disposed = false;
   private ackResolvers = new Map<number, () => void>();
+  private expirationTimer: number | null = null;
+  private disconnectGraceTimer: number | null = null;
+
+  private readonly localDevice: PeerDeviceInfo = getLocalDeviceInfo();
+  private receiverDevice: PeerDeviceInfo | null = null;
+  private signalingState: SignalingLinkState = 'disconnected';
+  private peerChannelState: PeerChannelState = 'idle';
+  private networkOnline: boolean =
+    typeof navigator !== 'undefined' ? navigator.onLine : true;
+
   private readonly callbacks: SenderCallbacks;
+
+  private readonly handleOnline = () => {
+    this.networkOnline = true;
+    this.emitDiagnostics();
+  };
+
+  private readonly handleOffline = () => {
+    this.networkOnline = false;
+    this.emitDiagnostics();
+  };
 
   constructor(callbacks: SenderCallbacks) {
     this.callbacks = callbacks;
+    if (typeof window !== 'undefined') {
+      window.addEventListener('online', this.handleOnline);
+      window.addEventListener('offline', this.handleOffline);
+    }
+    this.emitDiagnostics();
+  }
+
+  private emitDiagnostics(): void {
+    this.callbacks.onDiagnosticsChange?.({
+      senderDevice: this.localDevice,
+      receiverDevice: this.receiverDevice,
+      signalingState: this.signalingState,
+      peerChannelState: this.peerChannelState,
+      networkOnline: this.networkOnline,
+    });
+  }
+
+  private scheduleExpirationTimer(expiresAt: number): void {
+    this.clearExpirationTimer();
+    const delayMs = Math.max(0, expiresAt - Date.now());
+    this.expirationTimer = window.setTimeout(() => {
+      if (this.disposed || this.cancelled) return;
+      if (this.peerChannelState === 'streaming') return;
+      this.handleExpiration('Transfer session expired due to inactivity.');
+    }, delayMs + 250);
+  }
+
+  private clearExpirationTimer(): void {
+    if (this.expirationTimer !== null) {
+      window.clearTimeout(this.expirationTimer);
+      this.expirationTimer = null;
+    }
+  }
+
+  private clearDisconnectGraceTimer(): void {
+    if (this.disconnectGraceTimer !== null) {
+      window.clearTimeout(this.disconnectGraceTimer);
+      this.disconnectGraceTimer = null;
+    }
   }
 
   public async startSession(files: StagedFile[]): Promise<void> {
     this.cleanupPeerAndSocket();
     this.cancelled = false;
     this.disposed = false;
-    this.stagedFiles = files.filter((f) => Boolean(f.fileRef));
+    this.receiverDevice = null;
+    this.peerChannelState = 'idle';
+    this.signalingState = 'connecting';
+    this.emitDiagnostics();
 
+    this.stagedFiles = files.filter((f) => Boolean(f.fileRef));
     if (this.stagedFiles.length === 0) {
+      this.signalingState = 'error';
+      this.emitDiagnostics();
       this.callbacks.onPhaseChange('failed', 'No readable local file handles found.');
+      return;
+    }
+
+    if (!this.networkOnline) {
+      this.signalingState = 'error';
+      this.emitDiagnostics();
+      this.callbacks.onPhaseChange(
+        'failed',
+        'Your device appears to be offline. Reconnect to the internet and try again.',
+      );
       return;
     }
 
@@ -195,6 +279,9 @@ export class SenderTransferController {
       await isSocketConnectedPromise(socket);
       if (this.disposed) return;
 
+      this.signalingState = 'connected';
+      this.emitDiagnostics();
+
       const metadata = this.stagedFiles.map((f) => ({
         name: f.name,
         size: f.size,
@@ -205,7 +292,10 @@ export class SenderTransferController {
         code: string;
         authToken: string;
         expiresAt: number;
-      }>(socket, 'session:create', { files: metadata });
+      }>(socket, 'session:create', {
+        files: metadata,
+        device: this.localDevice,
+      });
 
       if (!res.ok || !res.data) {
         throw new Error(res.error?.message || 'Could not create transfer session.');
@@ -213,6 +303,7 @@ export class SenderTransferController {
 
       this.sessionCode = res.data.code;
       this.authToken = res.data.authToken;
+      this.scheduleExpirationTimer(res.data.expiresAt);
       this.callbacks.onSessionCode(res.data.code, res.data.expiresAt);
       this.callbacks.onPhaseChange(
         'waiting_for_receiver',
@@ -220,7 +311,9 @@ export class SenderTransferController {
       );
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Unable to start transfer session.';
+      this.signalingState = 'error';
       this.cleanupPeerAndSocket();
+      this.emitDiagnostics();
       this.callbacks.onPhaseChange('failed', msg);
     }
   }
@@ -228,19 +321,32 @@ export class SenderTransferController {
   public async approveReceiver(): Promise<void> {
     if (!this.socket || !this.sessionCode || !this.authToken) return;
 
+    this.peerChannelState = 'negotiating';
+    this.emitDiagnostics();
     this.callbacks.onPhaseChange('connecting', 'Authorizing receiver and initializing WebRTC...');
 
-    const res = await emitWithAck(this.socket, 'session:approve', {
-      code: this.sessionCode,
-      authToken: this.authToken,
-    });
+    const res = await emitWithAck<{ code: string; approvedAt: number; expiresAt?: number }>(
+      this.socket,
+      'session:approve',
+      {
+        code: this.sessionCode,
+        authToken: this.authToken,
+      },
+    );
 
     if (!res.ok) {
+      this.peerChannelState = 'failed';
+      this.emitDiagnostics();
       this.callbacks.onPhaseChange(
         'failed',
         res.error?.message || 'Unable to authorize receiver.',
       );
       return;
+    }
+
+    if (res.data?.expiresAt) {
+      this.scheduleExpirationTimer(res.data.expiresAt);
+      this.callbacks.onSessionExpirationUpdated?.(res.data.expiresAt);
     }
 
     await this.initiateWebRTCConnection();
@@ -255,6 +361,9 @@ export class SenderTransferController {
     });
 
     if (res.ok) {
+      this.receiverDevice = null;
+      this.peerChannelState = 'idle';
+      this.emitDiagnostics();
       this.callbacks.onPhaseChange(
         'waiting_for_receiver',
         'Connection request declined. Still waiting for an authorized receiver.',
@@ -283,6 +392,10 @@ export class SenderTransferController {
     }
 
     this.cleanupPeerAndSocket();
+    this.signalingState = 'disconnected';
+    this.peerChannelState = 'closed';
+    this.receiverDevice = null;
+    this.emitDiagnostics();
     this.callbacks.onPhaseChange('cancelled', reason);
   }
 
@@ -290,6 +403,10 @@ export class SenderTransferController {
     this.disposed = true;
     this.cancelled = true;
     this.rejectPendingAcks();
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('online', this.handleOnline);
+      window.removeEventListener('offline', this.handleOffline);
+    }
     if (this.socket && this.sessionCode && this.authToken) {
       this.socket.emit('session:leave', {
         code: this.sessionCode,
@@ -300,13 +417,22 @@ export class SenderTransferController {
   }
 
   private bindSocketListeners(socket: Socket): void {
-    socket.on('session:receiver-requested', () => {
-      if (this.disposed) return;
-      this.callbacks.onPhaseChange(
-        'pending_approval',
-        'A receiver entered your transfer code. Approve to establish the direct WebRTC channel.',
-      );
-    });
+    socket.on(
+      'session:receiver-requested',
+      (notice?: { receiverDevice?: PeerDeviceInfo | null }) => {
+        if (this.disposed) return;
+        this.receiverDevice = notice?.receiverDevice ?? {
+          label: 'Remote Peer Device',
+          category: 'unknown',
+        };
+        this.peerChannelState = 'idle';
+        this.emitDiagnostics();
+        this.callbacks.onPhaseChange(
+          'pending_approval',
+          'A receiver entered your transfer code. Approve to establish the direct WebRTC channel.',
+        );
+      },
+    );
 
     socket.on(
       'signal:answer',
@@ -334,36 +460,54 @@ export class SenderTransferController {
             this.pendingRemoteIce.push(payload.candidate);
           }
         } catch {
-          // Ignore malformed/late ICE candidates safely
+          // Ignore stale ICE candidates safely
         }
       },
     );
 
     socket.on('session:peer-disconnected', (notice: { reason?: string }) => {
       if (this.disposed) return;
-      this.cancelled = true;
+      const wasStreaming = this.peerChannelState === 'streaming';
+      this.receiverDevice = null;
       this.rejectPendingAcks();
       this.cleanupPeerOnly();
+
+      if (wasStreaming) {
+        this.cancelled = true;
+        this.peerChannelState = 'failed';
+        this.emitDiagnostics();
+        this.callbacks.onPhaseChange(
+          'failed',
+          notice?.reason || 'Receiver disconnected before the transfer finished.',
+        );
+        return;
+      }
+
+      this.cancelled = false;
+      this.peerChannelState = 'idle';
+      this.emitDiagnostics();
       this.callbacks.onPhaseChange(
         'waiting_for_receiver',
-        notice?.reason || 'Receiver disconnected. You can wait for another peer or cancel.',
+        notice?.reason ||
+          'Receiver disconnected. Your session code remains active so they can reconnect.',
       );
     });
 
     socket.on('session:expired', (notice: { reason?: string }) => {
       if (this.disposed) return;
-      this.handleFailure(notice?.reason || 'Transfer session expired due to inactivity.');
+      this.handleExpiration(notice?.reason || 'Transfer session expired due to inactivity.');
     });
 
     socket.on('disconnect', () => {
       if (this.disposed || this.cancelled) return;
-      // Only fail if DataChannel isn't already actively transferring/completed
+      this.signalingState = 'disconnected';
+      this.emitDiagnostics();
       if (!this.dc || this.dc.readyState !== 'open') {
+        this.cleanupPeerAndSocket();
         this.callbacks.onPhaseChange(
           'failed',
           'Disconnected from signaling server before peer channel opened.',
         );
-        this.cleanupPeerAndSocket();
       }
     });
   }
@@ -399,16 +543,28 @@ export class SenderTransferController {
         });
       };
 
-      pc.onconnectionstatechange = () => {
+      const handleConnState = (state: string) => {
         if (this.disposed || this.cancelled) return;
-        if (pc.connectionState === 'failed') {
+        if (state === 'connected' || state === 'completed') {
+          this.clearDisconnectGraceTimer();
+        } else if (state === 'failed') {
+          this.clearDisconnectGraceTimer();
           this.handleFailure(
             'Peer-to-peer WebRTC connection failed. Strict NAT/firewall may require a TURN relay.',
           );
-        } else if (pc.connectionState === 'disconnected') {
-          this.handleFailure('Peer connection dropped unexpectedly.');
+        } else if (state === 'disconnected') {
+          this.clearDisconnectGraceTimer();
+          this.disconnectGraceTimer = window.setTimeout(() => {
+            if (this.disposed || this.cancelled) return;
+            if (pc.connectionState === 'disconnected' || pc.iceConnectionState === 'disconnected') {
+              this.handleFailure('Peer connection dropped unexpectedly.');
+            }
+          }, TRANSIENT_DISCONNECT_GRACE_MS);
         }
       };
+
+      pc.onconnectionstatechange = () => handleConnState(pc.connectionState);
+      pc.oniceconnectionstatechange = () => handleConnState(pc.iceConnectionState);
 
       const offer = await pc.createOffer();
       await pc.setLocalDescription(offer);
@@ -436,6 +592,8 @@ export class SenderTransferController {
   private bindDataChannelListeners(channel: RTCDataChannel): void {
     channel.onopen = () => {
       if (this.disposed || this.cancelled) return;
+      this.peerChannelState = 'connected';
+      this.emitDiagnostics();
       const totalBytes = this.stagedFiles.reduce((acc, f) => acc + f.size, 0);
       const manifest: DataChannelControlMessage = {
         type: 'manifest',
@@ -470,6 +628,10 @@ export class SenderTransferController {
           this.cancelled = true;
           this.rejectPendingAcks();
           this.cleanupPeerAndSocket();
+          this.signalingState = 'disconnected';
+          this.peerChannelState = 'closed';
+          this.receiverDevice = null;
+          this.emitDiagnostics();
           this.callbacks.onPhaseChange('cancelled', msg.reason || 'Receiver cancelled the transfer.');
         }
       } catch {
@@ -491,22 +653,60 @@ export class SenderTransferController {
   }
 
   private async streamAllFiles(channel: RTCDataChannel): Promise<void> {
+    this.clearExpirationTimer();
+    this.peerChannelState = 'streaming';
+    this.emitDiagnostics();
+
     const totalBytes = this.stagedFiles.reduce((acc, f) => acc + f.size, 0);
+    const fileStates: FileTransferProgress[] = this.stagedFiles.map((file, idx) => ({
+      index: idx,
+      name: file.name,
+      size: file.size,
+      transferredBytes: 0,
+      percentage: 0,
+      status: 'queued',
+    }));
+
+    const transferStartTime = performance.now();
     let sentSoFar = 0;
-    let windowStartTime = performance.now();
+    let completedBytesBeforeCurrent = 0;
+    let completedFilesCount = 0;
+    let windowStartTime = transferStartTime;
     let windowBytes = 0;
-    let currentSpeedBps = 0;
+    let smoothedSpeedBps = 0;
+    let lastEmitTime = 0;
+
+    const emitMetrics = (currentIndex: number, force = false) => {
+      const now = performance.now();
+      if (!force && now - lastEmitTime < PROGRESS_EMIT_INTERVAL_MS) return;
+      lastEmitTime = now;
+
+      const flushedBytes = Math.min(totalBytes, Math.max(0, sentSoFar - channel.bufferedAmount));
+      const pct =
+        totalBytes > 0 ? Math.min(99, Math.floor((flushedBytes / totalBytes) * 100)) : 0;
+      const elapsedMs = Math.max(1, now - transferStartTime);
+      const averageBps = (flushedBytes / elapsedMs) * 1000;
+      const effectiveSpeed = smoothedSpeedBps > 0 ? smoothedSpeedBps : averageBps;
+      const etaSeconds = computeEtaSeconds(totalBytes - flushedBytes, effectiveSpeed);
+
+      this.callbacks.onProgress({
+        transferredBytes: flushedBytes,
+        totalBytes,
+        percentage: pct,
+        bytesPerSecond: smoothedSpeedBps,
+        averageBytesPerSecond: averageBps,
+        estimatedRemainingSeconds: etaSeconds,
+        elapsedMs,
+        currentFileIndex: currentIndex,
+        currentFileName: this.stagedFiles[currentIndex]?.name ?? '',
+        totalFiles: this.stagedFiles.length,
+        completedFilesCount,
+        fileProgress: fileStates.map((item) => ({ ...item })),
+      });
+    };
 
     this.callbacks.onPhaseChange('transferring', 'Streaming files directly over WebRTC DataChannel...');
-    this.callbacks.onProgress({
-      transferredBytes: 0,
-      totalBytes,
-      percentage: 0,
-      bytesPerSecond: 0,
-      currentFileIndex: 0,
-      currentFileName: this.stagedFiles[0]?.name ?? '',
-      totalFiles: this.stagedFiles.length,
-    });
+    emitMetrics(0, true);
 
     try {
       for (let index = 0; index < this.stagedFiles.length; index += 1) {
@@ -517,6 +717,9 @@ export class SenderTransferController {
         if (!file) {
           throw new Error(`Missing local file handle for ${item.name}.`);
         }
+
+        fileStates[index].status = 'transferring';
+        emitMetrics(index, true);
 
         const startMsg: DataChannelControlMessage = {
           type: 'file-start',
@@ -547,36 +750,42 @@ export class SenderTransferController {
           windowBytes += chunkLen;
 
           const now = performance.now();
-          const elapsedMs = now - windowStartTime;
-          if (elapsedMs >= SPEED_WINDOW_MS) {
-            currentSpeedBps = (windowBytes / elapsedMs) * 1000;
+          const elapsedWindow = now - windowStartTime;
+          if (elapsedWindow >= SPEED_WINDOW_MS) {
+            const instantBps = (windowBytes / elapsedWindow) * 1000;
+            smoothedSpeedBps =
+              smoothedSpeedBps > 0
+                ? smoothedSpeedBps * 0.6 + instantBps * 0.4
+                : instantBps;
             windowStartTime = now;
             windowBytes = 0;
           }
 
-          // Report actual flushed bytes (read bytes minus queued SCTP buffer)
-          const flushedBytes = Math.max(0, sentSoFar - channel.bufferedAmount);
-          const pct =
-            totalBytes > 0
-              ? Math.min(99, Math.floor((flushedBytes / totalBytes) * 100))
-              : 0;
+          const totalFlushed = Math.max(0, sentSoFar - channel.bufferedAmount);
+          const currentFileFlushed = Math.max(
+            0,
+            Math.min(item.size, totalFlushed - completedBytesBeforeCurrent),
+          );
+          fileStates[index].transferredBytes = currentFileFlushed;
+          fileStates[index].percentage =
+            item.size > 0
+              ? Math.min(99, Math.floor((currentFileFlushed / item.size) * 100))
+              : 100;
 
-          this.callbacks.onProgress({
-            transferredBytes: flushedBytes,
-            totalBytes,
-            percentage: pct,
-            bytesPerSecond: currentSpeedBps,
-            currentFileIndex: index,
-            currentFileName: item.name,
-            totalFiles: this.stagedFiles.length,
-          });
+          emitMetrics(index);
         }
 
         const endMsg: DataChannelControlMessage = { type: 'file-end', index };
         channel.send(JSON.stringify(endMsg));
 
-        // Wait for receiver to verify byte count & assemble Blob before advancing
         await this.waitForFileAck(index);
+
+        completedBytesBeforeCurrent += item.size;
+        completedFilesCount += 1;
+        fileStates[index].transferredBytes = item.size;
+        fileStates[index].percentage = 100;
+        fileStates[index].status = 'completed';
+        emitMetrics(index, true);
       }
 
       if (this.cancelled || this.disposed) return;
@@ -584,14 +793,30 @@ export class SenderTransferController {
       const completeMsg: DataChannelControlMessage = { type: 'transfer-complete' };
       channel.send(JSON.stringify(completeMsg));
 
+      const totalElapsedMs = Math.max(1, performance.now() - transferStartTime);
+      const averageBps = (totalBytes / totalElapsedMs) * 1000;
+
+      this.peerChannelState = 'closed';
+      this.emitDiagnostics();
+
       this.callbacks.onProgress({
         transferredBytes: totalBytes,
         totalBytes,
         percentage: 100,
-        bytesPerSecond: currentSpeedBps,
+        bytesPerSecond: smoothedSpeedBps > 0 ? smoothedSpeedBps : averageBps,
+        averageBytesPerSecond: averageBps,
+        estimatedRemainingSeconds: 0,
+        elapsedMs: totalElapsedMs,
         currentFileIndex: this.stagedFiles.length - 1,
         currentFileName: this.stagedFiles[this.stagedFiles.length - 1]?.name ?? '',
         totalFiles: this.stagedFiles.length,
+        completedFilesCount: this.stagedFiles.length,
+        fileProgress: fileStates.map((item) => ({
+          ...item,
+          transferredBytes: item.size,
+          percentage: 100,
+          status: 'completed',
+        })),
       });
 
       this.callbacks.onPhaseChange(
@@ -599,7 +824,6 @@ export class SenderTransferController {
         `Delivered ${this.stagedFiles.length} ${this.stagedFiles.length === 1 ? 'file' : 'files'} directly to receiver.`,
       );
 
-      // Leave session & release signaling/peer resources cleanly after completion
       window.setTimeout(() => {
         if (!this.disposed) {
           this.disposeResourcesAfterCompletion();
@@ -649,10 +873,24 @@ export class SenderTransferController {
     }
   }
 
+  private handleExpiration(message: string): void {
+    this.cancelled = true;
+    this.rejectPendingAcks();
+    this.cleanupPeerAndSocket();
+    this.signalingState = 'expired';
+    this.peerChannelState = 'closed';
+    this.receiverDevice = null;
+    this.emitDiagnostics();
+    this.callbacks.onPhaseChange('expired', message);
+  }
+
   private handleFailure(message: string): void {
     this.cancelled = true;
     this.rejectPendingAcks();
     this.cleanupPeerAndSocket();
+    this.peerChannelState = 'failed';
+    this.signalingState = 'error';
+    this.emitDiagnostics();
     this.callbacks.onPhaseChange('failed', message);
   }
 
@@ -664,9 +902,13 @@ export class SenderTransferController {
       });
     }
     this.cleanupPeerAndSocket();
+    this.signalingState = 'disconnected';
+    this.peerChannelState = 'closed';
+    this.emitDiagnostics();
   }
 
   private cleanupPeerOnly(): void {
+    this.clearDisconnectGraceTimer();
     this.pendingRemoteIce = [];
     if (this.dc) {
       this.dc.onopen = null;
@@ -683,6 +925,7 @@ export class SenderTransferController {
     if (this.pc) {
       this.pc.onicecandidate = null;
       this.pc.onconnectionstatechange = null;
+      this.pc.oniceconnectionstatechange = null;
       this.pc.ondatachannel = null;
       try {
         this.pc.close();
@@ -694,6 +937,7 @@ export class SenderTransferController {
   }
 
   private cleanupPeerAndSocket(): void {
+    this.clearExpirationTimer();
     this.cleanupPeerOnly();
     this.sessionCode = null;
     this.authToken = null;
@@ -708,8 +952,10 @@ export class SenderTransferController {
 export interface ReceiverCallbacks {
   onStateChange: (state: ReceiveConnectionState, message: string) => void;
   onManifest: (files: IncomingFileItem[]) => void;
+  onSessionMeta?: (expiresAt: number) => void;
   onProgress: (metrics: TransferProgressMetrics) => void;
   onFileSaved: (file: CompletedReceivedFile) => void;
+  onDiagnosticsChange?: (snapshot: PeerStatusSnapshot) => void;
 }
 
 export class ReceiverTransferController {
@@ -721,34 +967,113 @@ export class ReceiverTransferController {
   private pendingRemoteIce: RTCIceCandidateInit[] = [];
   private cancelled = false;
   private disposed = false;
+  private expirationTimer: number | null = null;
+  private disconnectGraceTimer: number | null = null;
 
   // Streaming reassembly state
   private totalManifestBytes = 0;
   private totalManifestFiles = 0;
   private totalReceivedBytes = 0;
+  private transferStartTime = 0;
   private activeFileIndex = -1;
   private activeFileName = '';
   private activeFileSize = 0;
   private activeFileMime = 'application/octet-stream';
   private activeFileReceivedBytes = 0;
   private activeFileChunks: ArrayBuffer[] = [];
+  private fileProgressStates: FileTransferProgress[] = [];
+  private completedFilesCount = 0;
   private windowStartTime = 0;
   private windowBytes = 0;
-  private currentSpeedBps = 0;
+  private smoothedSpeedBps = 0;
+  private lastEmitTime = 0;
+  private savedObjectUrls: string[] = [];
+
+  private readonly localDevice: PeerDeviceInfo = getLocalDeviceInfo();
+  private senderDevice: PeerDeviceInfo | null = null;
+  private signalingState: SignalingLinkState = 'disconnected';
+  private peerChannelState: PeerChannelState = 'idle';
+  private networkOnline: boolean =
+    typeof navigator !== 'undefined' ? navigator.onLine : true;
 
   private readonly callbacks: ReceiverCallbacks;
 
+  private readonly handleOnline = () => {
+    this.networkOnline = true;
+    this.emitDiagnostics();
+  };
+
+  private readonly handleOffline = () => {
+    this.networkOnline = false;
+    this.emitDiagnostics();
+  };
+
   constructor(callbacks: ReceiverCallbacks) {
     this.callbacks = callbacks;
+    if (typeof window !== 'undefined') {
+      window.addEventListener('online', this.handleOnline);
+      window.addEventListener('offline', this.handleOffline);
+    }
+    this.emitDiagnostics();
+  }
+
+  private emitDiagnostics(): void {
+    this.callbacks.onDiagnosticsChange?.({
+      senderDevice: this.senderDevice,
+      receiverDevice: this.localDevice,
+      signalingState: this.signalingState,
+      peerChannelState: this.peerChannelState,
+      networkOnline: this.networkOnline,
+    });
+  }
+
+  private scheduleExpirationTimer(expiresAt: number): void {
+    this.clearExpirationTimer();
+    const delayMs = Math.max(0, expiresAt - Date.now());
+    this.expirationTimer = window.setTimeout(() => {
+      if (this.disposed || this.cancelled) return;
+      if (this.peerChannelState === 'streaming') return;
+      this.handleExpiration('Transfer session expired due to inactivity.');
+    }, delayMs + 250);
+  }
+
+  private clearExpirationTimer(): void {
+    if (this.expirationTimer !== null) {
+      window.clearTimeout(this.expirationTimer);
+      this.expirationTimer = null;
+    }
+  }
+
+  private clearDisconnectGraceTimer(): void {
+    if (this.disconnectGraceTimer !== null) {
+      window.clearTimeout(this.disconnectGraceTimer);
+      this.disconnectGraceTimer = null;
+    }
+  }
+
+  private revokeSavedObjectUrls(): void {
+    for (const url of this.savedObjectUrls) {
+      try {
+        URL.revokeObjectURL(url);
+      } catch {
+        // Ignore revocation errors
+      }
+    }
+    this.savedObjectUrls = [];
   }
 
   public async connectWithCode(formattedOrRawCode: string): Promise<void> {
     this.cleanupAllResources();
+    this.revokeSavedObjectUrls();
     this.cancelled = false;
     this.disposed = false;
+    this.senderDevice = null;
+    this.peerChannelState = 'idle';
 
     const cleanCode = formattedOrRawCode.toUpperCase().replace(/[^A-Z0-9]/g, '');
     if (cleanCode.length !== 8) {
+      this.signalingState = 'disconnected';
+      this.emitDiagnostics();
       this.callbacks.onStateChange(
         'invalid_code',
         'Transfer code must be exactly 8 uppercase alphanumeric characters.',
@@ -756,6 +1081,18 @@ export class ReceiverTransferController {
       return;
     }
 
+    if (!this.networkOnline) {
+      this.signalingState = 'error';
+      this.emitDiagnostics();
+      this.callbacks.onStateChange(
+        'connection_failed',
+        'Your device is offline. Reconnect to the internet and try again.',
+      );
+      return;
+    }
+
+    this.signalingState = 'connecting';
+    this.emitDiagnostics();
     this.callbacks.onStateChange('connecting', 'Connecting to signaling server...');
 
     try {
@@ -766,24 +1103,58 @@ export class ReceiverTransferController {
       await isSocketConnectedPromise(socket);
       if (this.disposed) return;
 
+      this.signalingState = 'connected';
+      this.emitDiagnostics();
+
       const joinRes = await emitWithAck<{
         code: string;
         authToken: string;
         files: Array<{ name: string; size: number; type: string }>;
-      }>(socket, 'session:join', { code: cleanCode });
+        senderDevice?: PeerDeviceInfo | null;
+        expiresAt?: number;
+      }>(socket, 'session:join', {
+        code: cleanCode,
+        device: this.localDevice,
+      });
 
       if (!joinRes.ok || !joinRes.data) {
         const errCode = joinRes.error?.code;
-        if (errCode === 'INVALID_CODE' || errCode === 'NOT_FOUND_OR_EXPIRED') {
-          throw new Error(joinRes.error?.message || 'Transfer code is invalid or has expired.');
+        if (errCode === 'NOT_FOUND_OR_EXPIRED') {
+          this.cleanupAllResources();
+          this.signalingState = 'expired';
+          this.emitDiagnostics();
+          this.callbacks.onStateChange(
+            'expired',
+            joinRes.error?.message || 'Transfer code is invalid or has expired.',
+          );
+          return;
         }
         throw new Error(joinRes.error?.message || 'Unable to join transfer session.');
       }
 
       this.sessionCode = joinRes.data.code;
       this.authToken = joinRes.data.authToken;
+      this.senderDevice = joinRes.data.senderDevice ?? {
+        label: 'Remote Sender Device',
+        category: 'unknown',
+      };
+      if (joinRes.data.expiresAt) {
+        this.scheduleExpirationTimer(joinRes.data.expiresAt);
+        this.callbacks.onSessionMeta?.(joinRes.data.expiresAt);
+      }
+      this.emitDiagnostics();
 
       if (Array.isArray(joinRes.data.files) && joinRes.data.files.length > 0) {
+        this.totalManifestFiles = joinRes.data.files.length;
+        this.totalManifestBytes = joinRes.data.files.reduce((sum, f) => sum + f.size, 0);
+        this.fileProgressStates = joinRes.data.files.map((f, index) => ({
+          index,
+          name: f.name,
+          size: f.size,
+          transferredBytes: 0,
+          percentage: 0,
+          status: 'queued',
+        }));
         this.callbacks.onManifest(
           joinRes.data.files.map((f, index) => ({
             id: `incoming-${index}-${f.name}`,
@@ -802,13 +1173,17 @@ export class ReceiverTransferController {
       );
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Unable to join transfer session.';
+      this.signalingState = 'error';
       this.cleanupAllResources();
+      this.emitDiagnostics();
       this.callbacks.onStateChange('connection_failed', msg);
     }
   }
 
   public acceptAndDownload(): void {
     if (!this.dc || this.dc.readyState !== 'open') {
+      this.peerChannelState = 'failed';
+      this.emitDiagnostics();
       this.callbacks.onStateChange(
         'connection_failed',
         'WebRTC DataChannel is not open. Please retry connecting.',
@@ -816,12 +1191,29 @@ export class ReceiverTransferController {
       return;
     }
 
+    this.clearExpirationTimer();
     this.totalReceivedBytes = 0;
-    this.windowStartTime = performance.now();
+    this.completedFilesCount = 0;
+    this.transferStartTime = performance.now();
+    this.windowStartTime = this.transferStartTime;
     this.windowBytes = 0;
-    this.currentSpeedBps = 0;
+    this.smoothedSpeedBps = 0;
+    this.lastEmitTime = 0;
 
+    if (this.fileProgressStates.length > 0) {
+      this.fileProgressStates = this.fileProgressStates.map((item) => ({
+        ...item,
+        transferredBytes: 0,
+        percentage: 0,
+        status: 'queued',
+      }));
+    }
+
+    this.peerChannelState = 'streaming';
+    this.emitDiagnostics();
     this.callbacks.onStateChange('transferring', 'Receiving files directly from sender...');
+    this.emitProgress(true);
+
     const msg: DataChannelControlMessage = { type: 'accept' };
     this.dc.send(JSON.stringify(msg));
   }
@@ -846,6 +1238,10 @@ export class ReceiverTransferController {
     }
 
     this.cleanupAllResources();
+    this.signalingState = 'disconnected';
+    this.peerChannelState = 'closed';
+    this.senderDevice = null;
+    this.emitDiagnostics();
     this.callbacks.onStateChange('cancelled', reason);
   }
 
@@ -858,6 +1254,11 @@ export class ReceiverTransferController {
       });
     }
     this.cleanupAllResources();
+    this.revokeSavedObjectUrls();
+    this.senderDevice = null;
+    this.signalingState = 'disconnected';
+    this.peerChannelState = 'idle';
+    this.emitDiagnostics();
     this.callbacks.onManifest([]);
     this.callbacks.onStateChange(
       'idle',
@@ -868,6 +1269,10 @@ export class ReceiverTransferController {
   public dispose(): void {
     this.disposed = true;
     this.cancelled = true;
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('online', this.handleOnline);
+      window.removeEventListener('offline', this.handleOffline);
+    }
     if (this.socket && this.sessionCode && this.authToken) {
       this.socket.emit('session:leave', {
         code: this.sessionCode,
@@ -875,18 +1280,69 @@ export class ReceiverTransferController {
       });
     }
     this.cleanupAllResources();
+    this.revokeSavedObjectUrls();
+  }
+
+  private emitProgress(force = false): void {
+    const now = performance.now();
+    if (!force && now - this.lastEmitTime < PROGRESS_EMIT_INTERVAL_MS) return;
+    lastEmitTimeSafe: {
+      this.lastEmitTime = now;
+      break lastEmitTimeSafe;
+    }
+
+    const elapsedMs =
+      this.transferStartTime > 0 ? Math.max(1, now - this.transferStartTime) : 0;
+    const averageBps =
+      elapsedMs > 0 ? (this.totalReceivedBytes / elapsedMs) * 1000 : 0;
+    const effectiveSpeed = this.smoothedSpeedBps > 0 ? this.smoothedSpeedBps : averageBps;
+    const pct =
+      this.totalManifestBytes > 0
+        ? Math.min(99, Math.floor((this.totalReceivedBytes / this.totalManifestBytes) * 100))
+        : 0;
+
+    this.callbacks.onProgress({
+      transferredBytes: this.totalReceivedBytes,
+      totalBytes: this.totalManifestBytes,
+      percentage: pct,
+      bytesPerSecond: this.smoothedSpeedBps,
+      averageBytesPerSecond: averageBps,
+      estimatedRemainingSeconds: computeEtaSeconds(
+        this.totalManifestBytes - this.totalReceivedBytes,
+        effectiveSpeed,
+      ),
+      elapsedMs,
+      currentFileIndex: Math.max(0, this.activeFileIndex),
+      currentFileName: this.activeFileName,
+      totalFiles: this.totalManifestFiles,
+      completedFilesCount: this.completedFilesCount,
+      fileProgress: this.fileProgressStates.map((item) => ({ ...item })),
+    });
   }
 
   private bindSocketListeners(socket: Socket): void {
-    socket.on('session:approved', async () => {
+    socket.on('session:approved', async (notice?: { expiresAt?: number }) => {
       if (this.disposed || this.cancelled) return;
-      this.callbacks.onStateChange('connecting', 'Sender approved. Negotiating WebRTC peer connection...');
+      if (notice?.expiresAt) {
+        this.scheduleExpirationTimer(notice.expiresAt);
+        this.callbacks.onSessionMeta?.(notice.expiresAt);
+      }
+      this.peerChannelState = 'negotiating';
+      this.emitDiagnostics();
+      this.callbacks.onStateChange(
+        'connecting',
+        'Sender approved. Negotiating WebRTC peer connection...',
+      );
       await this.preparePeerConnection();
     });
 
     socket.on('session:rejected', (notice: { reason?: string }) => {
       if (this.disposed) return;
       this.cleanupAllResources();
+      this.signalingState = 'disconnected';
+      this.peerChannelState = 'closed';
+      this.senderDevice = null;
+      this.emitDiagnostics();
       this.callbacks.onStateChange(
         'connection_failed',
         notice?.reason || 'The sender declined the connection request.',
@@ -952,7 +1408,16 @@ export class ReceiverTransferController {
 
     socket.on('session:expired', (notice: { reason?: string }) => {
       if (this.disposed) return;
-      this.handleFailure(notice?.reason || 'Transfer session expired.');
+      this.handleExpiration(notice?.reason || 'Transfer session expired.');
+    });
+
+    socket.on('disconnect', () => {
+      if (this.disposed || this.cancelled) return;
+      this.signalingState = 'disconnected';
+      this.emitDiagnostics();
+      if (!this.dc || this.dc.readyState !== 'open') {
+        this.handleFailure('Disconnected from signaling server before peer channel opened.');
+      }
     });
   }
 
@@ -978,16 +1443,28 @@ export class ReceiverTransferController {
       });
     };
 
-    pc.onconnectionstatechange = () => {
+    const handleConnState = (state: string) => {
       if (this.disposed || this.cancelled) return;
-      if (pc.connectionState === 'failed') {
+      if (state === 'connected' || state === 'completed') {
+        this.clearDisconnectGraceTimer();
+      } else if (state === 'failed') {
+        this.clearDisconnectGraceTimer();
         this.handleFailure(
           'Peer-to-peer WebRTC connection failed. Network NAT/firewall may require a TURN server.',
         );
-      } else if (pc.connectionState === 'disconnected') {
-        this.handleFailure('Peer connection disconnected unexpectedly.');
+      } else if (state === 'disconnected') {
+        this.clearDisconnectGraceTimer();
+        this.disconnectGraceTimer = window.setTimeout(() => {
+          if (this.disposed || this.cancelled) return;
+          if (pc.connectionState === 'disconnected' || pc.iceConnectionState === 'disconnected') {
+            this.handleFailure('Peer connection disconnected unexpectedly.');
+          }
+        }, TRANSIENT_DISCONNECT_GRACE_MS);
       }
     };
+
+    pc.onconnectionstatechange = () => handleConnState(pc.connectionState);
+    pc.oniceconnectionstatechange = () => handleConnState(pc.iceConnectionState);
 
     pc.ondatachannel = (event) => {
       const channel = event.channel;
@@ -1038,6 +1515,16 @@ export class ReceiverTransferController {
     if (msg.type === 'manifest') {
       this.totalManifestBytes = msg.totalBytes;
       this.totalManifestFiles = msg.files.length;
+      this.fileProgressStates = msg.files.map((f) => ({
+        index: f.index,
+        name: f.name,
+        size: f.size,
+        transferredBytes: 0,
+        percentage: 0,
+        status: 'queued',
+      }));
+      this.peerChannelState = 'connected';
+      this.emitDiagnostics();
       this.callbacks.onManifest(
         msg.files.map((f) => ({
           id: `incoming-${f.index}-${f.name}`,
@@ -1062,6 +1549,11 @@ export class ReceiverTransferController {
       this.activeFileSize = msg.size;
       this.activeFileMime = msg.mimeType || 'application/octet-stream';
       this.activeFileReceivedBytes = 0;
+
+      if (this.fileProgressStates[msg.index]) {
+        this.fileProgressStates[msg.index].status = 'transferring';
+      }
+      this.emitProgress(true);
       return;
     }
 
@@ -1077,17 +1569,29 @@ export class ReceiverTransferController {
       const assembledBlob = new Blob(this.activeFileChunks, {
         type: this.activeFileMime,
       });
-      // Immediately release chunk ArrayBuffer references
       this.activeFileChunks = [];
 
-      triggerBrowserBlobDownload(assembledBlob, this.activeFileName);
+      const downloadUrl = URL.createObjectURL(assembledBlob);
+      this.savedObjectUrls.push(downloadUrl);
+      triggerBrowserBlobDownload(downloadUrl, this.activeFileName);
+
+      if (this.fileProgressStates[msg.index]) {
+        this.fileProgressStates[msg.index].transferredBytes = this.activeFileSize;
+        this.fileProgressStates[msg.index].percentage = 100;
+        this.fileProgressStates[msg.index].status = 'completed';
+      }
+      this.completedFilesCount += 1;
+      this.emitProgress(true);
 
       this.callbacks.onFileSaved({
         id: `saved-${msg.index}-${Date.now()}`,
+        index: msg.index,
         name: this.activeFileName,
+        extension: getFileExtension(this.activeFileName),
         size: this.activeFileSize,
         type: this.activeFileMime,
         completedAt: Date.now(),
+        downloadUrl,
       });
 
       const ack: DataChannelControlMessage = { type: 'file-ack', index: msg.index };
@@ -1096,14 +1600,31 @@ export class ReceiverTransferController {
     }
 
     if (msg.type === 'transfer-complete') {
+      const elapsedMs =
+        this.transferStartTime > 0 ? Math.max(1, performance.now() - this.transferStartTime) : 1;
+      const averageBps = (this.totalManifestBytes / elapsedMs) * 1000;
+
+      this.peerChannelState = 'closed';
+      this.emitDiagnostics();
+
       this.callbacks.onProgress({
         transferredBytes: this.totalManifestBytes,
         totalBytes: this.totalManifestBytes,
         percentage: 100,
-        bytesPerSecond: this.currentSpeedBps,
+        bytesPerSecond: this.smoothedSpeedBps > 0 ? this.smoothedSpeedBps : averageBps,
+        averageBytesPerSecond: averageBps,
+        estimatedRemainingSeconds: 0,
+        elapsedMs,
         currentFileIndex: Math.max(0, this.totalManifestFiles - 1),
         currentFileName: this.activeFileName,
         totalFiles: this.totalManifestFiles,
+        completedFilesCount: this.totalManifestFiles,
+        fileProgress: this.fileProgressStates.map((item) => ({
+          ...item,
+          transferredBytes: item.size,
+          percentage: 100,
+          status: 'completed',
+        })),
       });
       this.callbacks.onStateChange(
         'completed',
@@ -1120,6 +1641,10 @@ export class ReceiverTransferController {
     if (msg.type === 'cancel') {
       this.cancelled = true;
       this.cleanupAllResources();
+      this.signalingState = 'disconnected';
+      this.peerChannelState = 'closed';
+      this.senderDevice = null;
+      this.emitDiagnostics();
       this.callbacks.onStateChange('cancelled', msg.reason || 'Sender cancelled the transfer.');
     }
   }
@@ -1132,27 +1657,27 @@ export class ReceiverTransferController {
     this.windowBytes += len;
 
     const now = performance.now();
-    const elapsedMs = now - this.windowStartTime;
-    if (elapsedMs >= SPEED_WINDOW_MS) {
-      this.currentSpeedBps = (this.windowBytes / elapsedMs) * 1000;
+    const elapsedWindow = now - this.windowStartTime;
+    if (elapsedWindow >= SPEED_WINDOW_MS) {
+      const instantBps = (this.windowBytes / elapsedWindow) * 1000;
+      this.smoothedSpeedBps =
+        this.smoothedSpeedBps > 0
+          ? this.smoothedSpeedBps * 0.6 + instantBps * 0.4
+          : instantBps;
       this.windowStartTime = now;
       this.windowBytes = 0;
     }
 
-    const pct =
-      this.totalManifestBytes > 0
-        ? Math.min(99, Math.floor((this.totalReceivedBytes / this.totalManifestBytes) * 100))
-        : 0;
+    if (this.activeFileIndex >= 0 && this.fileProgressStates[this.activeFileIndex]) {
+      const fileState = this.fileProgressStates[this.activeFileIndex];
+      fileState.transferredBytes = Math.min(fileState.size, this.activeFileReceivedBytes);
+      fileState.percentage =
+        fileState.size > 0
+          ? Math.min(99, Math.floor((fileState.transferredBytes / fileState.size) * 100))
+          : 100;
+    }
 
-    this.callbacks.onProgress({
-      transferredBytes: this.totalReceivedBytes,
-      totalBytes: this.totalManifestBytes,
-      percentage: pct,
-      bytesPerSecond: this.currentSpeedBps,
-      currentFileIndex: Math.max(0, this.activeFileIndex),
-      currentFileName: this.activeFileName,
-      totalFiles: this.totalManifestFiles,
-    });
+    this.emitProgress(false);
   }
 
   private async flushPendingIceCandidates(): Promise<void> {
@@ -1168,9 +1693,22 @@ export class ReceiverTransferController {
     }
   }
 
+  private handleExpiration(message: string): void {
+    this.cancelled = true;
+    this.cleanupAllResources();
+    this.signalingState = 'expired';
+    this.peerChannelState = 'closed';
+    this.senderDevice = null;
+    this.emitDiagnostics();
+    this.callbacks.onStateChange('expired', message);
+  }
+
   private handleFailure(message: string): void {
     this.cancelled = true;
     this.cleanupAllResources();
+    this.signalingState = 'error';
+    this.peerChannelState = 'failed';
+    this.emitDiagnostics();
     this.callbacks.onStateChange('connection_failed', message);
   }
 
@@ -1182,9 +1720,14 @@ export class ReceiverTransferController {
       });
     }
     this.cleanupAllResources();
+    this.signalingState = 'disconnected';
+    this.peerChannelState = 'closed';
+    this.emitDiagnostics();
   }
 
   private cleanupAllResources(): void {
+    this.clearExpirationTimer();
+    this.clearDisconnectGraceTimer();
     this.activeFileChunks = [];
     this.pendingRemoteIce = [];
     this.activeFileReceivedBytes = 0;
@@ -1206,6 +1749,7 @@ export class ReceiverTransferController {
     if (this.pc) {
       this.pc.onicecandidate = null;
       this.pc.onconnectionstatechange = null;
+      this.pc.oniceconnectionstatechange = null;
       this.pc.ondatachannel = null;
       try {
         this.pc.close();

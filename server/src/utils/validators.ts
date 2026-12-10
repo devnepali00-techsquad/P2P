@@ -1,5 +1,7 @@
 import type {
+  DeviceCategory,
   FileMetadataSummary,
+  PeerDeviceSummary,
   SignalAnswerPayload,
   SignalIceCandidatePayload,
   SignalOfferPayload,
@@ -10,6 +12,7 @@ const AUTH_TOKEN_REGEX = /^[a-f0-9]{64}$/;
 const MAX_FILES_PER_SESSION = 50;
 const MAX_FILENAME_LENGTH = 255;
 const MAX_MIME_LENGTH = 128;
+const MAX_DEVICE_LABEL_LENGTH = 48;
 const MAX_SDP_LENGTH = 32 * 1024;
 const MAX_CANDIDATE_LENGTH = 2048;
 
@@ -26,6 +29,25 @@ export function validateAuthToken(raw: unknown): string | null {
   if (typeof raw !== 'string') return null;
   const trimmed = raw.trim();
   return AUTH_TOKEN_REGEX.test(trimmed) ? trimmed : null;
+}
+
+export function validateDeviceSummary(raw: unknown): PeerDeviceSummary | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+  const rawLabel = typeof obj.label === 'string' ? obj.label : '';
+  const cleanedLabel = rawLabel
+    .replace(/[\x00-\x1F\x7F<>]/g, '')
+    .trim()
+    .slice(0, MAX_DEVICE_LABEL_LENGTH);
+  if (!cleanedLabel) return null;
+
+  const rawCategory = obj.category;
+  const category: DeviceCategory =
+    rawCategory === 'desktop' || rawCategory === 'mobile' || rawCategory === 'tablet'
+      ? rawCategory
+      : 'unknown';
+
+  return { label: cleanedLabel, category };
 }
 
 export function validateFileMetadataList(

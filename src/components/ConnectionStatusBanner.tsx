@@ -1,6 +1,7 @@
 import {
   AlertCircle,
   CheckCircle2,
+  Clock,
   Download,
   Link2,
   Loader2,
@@ -24,13 +25,14 @@ const STATE_LABELS: Record<ReceiveConnectionState, string> = {
   transferring: 'Transferring',
   completed: 'Completed',
   cancelled: 'Cancelled',
+  expired: 'Session Expired',
   invalid_code: 'Invalid Code',
   connection_failed: 'Connection Failed',
 };
 
 export function ConnectionStatusBanner({ state, message }: ConnectionStatusBannerProps) {
   const isError = state === 'connection_failed';
-  const isWarning = state === 'invalid_code' || state === 'cancelled';
+  const isWarning = state === 'invalid_code' || state === 'cancelled' || state === 'expired';
   const isSuccess = state === 'connected' || state === 'completed';
   const isActive =
     state === 'connecting' || state === 'awaiting_approval' || state === 'transferring';
@@ -69,6 +71,11 @@ export function ConnectionStatusBanner({ state, message }: ConnectionStatusBanne
         ) : isSuccess ? (
           <CheckCircle2
             className="h-4 w-4 text-emerald-600 dark:text-emerald-400"
+            strokeWidth={2}
+          />
+        ) : state === 'expired' ? (
+          <Clock
+            className="h-4 w-4 text-amber-600 dark:text-amber-400"
             strokeWidth={2}
           />
         ) : state === 'cancelled' ? (

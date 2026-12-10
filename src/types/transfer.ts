@@ -2,6 +2,36 @@ export type ThemeMode = 'light' | 'dark';
 
 export type TransferRole = 'sender' | 'receiver';
 
+export type DeviceCategory = 'desktop' | 'mobile' | 'tablet' | 'unknown';
+
+export interface PeerDeviceInfo {
+  label: string;
+  category: DeviceCategory;
+}
+
+export type SignalingLinkState =
+  | 'disconnected'
+  | 'connecting'
+  | 'connected'
+  | 'expired'
+  | 'error';
+
+export type PeerChannelState =
+  | 'idle'
+  | 'negotiating'
+  | 'connected'
+  | 'streaming'
+  | 'closed'
+  | 'failed';
+
+export interface PeerStatusSnapshot {
+  senderDevice: PeerDeviceInfo | null;
+  receiverDevice: PeerDeviceInfo | null;
+  signalingState: SignalingLinkState;
+  peerChannelState: PeerChannelState;
+  networkOnline: boolean;
+}
+
 export type ConnectionPhase =
   | 'idle'
   | 'staging'
@@ -16,6 +46,7 @@ export type ReceiveConnectionState =
   | 'transferring'
   | 'completed'
   | 'cancelled'
+  | 'expired'
   | 'invalid_code'
   | 'connection_failed';
 
@@ -29,7 +60,24 @@ export type SendTransferPhase =
   | 'transferring'
   | 'completed'
   | 'cancelled'
+  | 'expired'
   | 'failed';
+
+export type FileTransferStatus =
+  | 'queued'
+  | 'transferring'
+  | 'completed'
+  | 'cancelled'
+  | 'failed';
+
+export interface FileTransferProgress {
+  index: number;
+  name: string;
+  size: number;
+  transferredBytes: number;
+  percentage: number;
+  status: FileTransferStatus;
+}
 
 export interface IncomingFileItem {
   id: string;
@@ -42,10 +90,13 @@ export interface IncomingFileItem {
 
 export interface CompletedReceivedFile {
   id: string;
+  index: number;
   name: string;
+  extension: string;
   size: number;
   type: string;
   completedAt: number;
+  downloadUrl?: string;
 }
 
 export interface TransferProgressMetrics {
@@ -53,9 +104,14 @@ export interface TransferProgressMetrics {
   totalBytes: number;
   percentage: number;
   bytesPerSecond: number;
+  averageBytesPerSecond: number;
+  estimatedRemainingSeconds: number | null;
+  elapsedMs: number;
   currentFileIndex: number;
   currentFileName: string;
   totalFiles: number;
+  completedFilesCount: number;
+  fileProgress: FileTransferProgress[];
 }
 
 export interface StagedFile {
@@ -76,3 +132,12 @@ export interface InvalidFileIssue {
 }
 
 export type SendWorkspaceView = 'queue' | 'session';
+
+export interface InterruptedSessionSnapshot {
+  role: TransferRole;
+  code: string | null;
+  phase: string;
+  files: Array<{ name: string; size: number; type: string }>;
+  expiresAt: number | null;
+  updatedAt: number;
+}
